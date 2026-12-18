@@ -27,7 +27,11 @@ import kotlin.math.abs
  * [physicalId] is the physical camera the HAL reports in LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID
  * when that lens is in use.
  */
-data class Lens(val ratio: Float, val label: String, val physicalId: String)
+/**
+ * A rear physical camera. [optical] is false for a crop mode of another lens (same focal length,
+ * smaller sensor area: the Pixel 8 lists its main sensor's 2x crop as camera 4), which is no extra lens.
+ */
+data class Lens(val ratio: Float, val label: String, val physicalId: String, val optical: Boolean = true)
 
 /** A concurrently openable back/front pair and the stream sizes chosen for each. */
 data class CameraPlan(
@@ -39,6 +43,9 @@ data class CameraPlan(
     val lenses: List<Lens>,
     /** Fixed back-camera rates (30, 60) as exact AE ranges, ascending; empty unless the front also offers 30. The front streams at most 30. */
     val nativeFps: List<Int>,
+    /** CONTROL_ZOOM_RATIO_RANGE of the back (logical) and front cameras. */
+    val backZoom: Range<Float>,
+    val frontZoom: Range<Float>,
 ) {
     /** Recording rates offered: every choice some native rate can serve (24 is a 30 fps stream with dropped frames). */
     val fpsOptions: List<Int> = DualConfig.FPS_CHOICES.filter { f -> nativeFps.any { it >= f } }
@@ -95,6 +102,18 @@ class DualCamera(context: Context) {
     private var frontSession: CameraCaptureSession? = null
     private var backBuilder: CaptureRequest.Builder? = null
     @Volatile private var backZoom = 1f
+    @Volatile private var frontZoom = 1f
+
+    /**
+     * True when the ultra-wide is reached by binding the stream to it (a session restart, see
+     * [setLens]) instead of a logical zoom below 1x. Starts true on two-lens phones (Pixel 5 class,
+     * see [lensBinding]); set at run time if a logical camera fails while zoomed below 1x, so a phone
+     * whose HAL cannot do that keeps working the slow way. The UI reads it before each rebind.
+     */
+    @Volatile var rebindWide = false
+        private set
+    private var frontBuilder: CaptureRequest.Builder? = null
+    private val frontZoomPosted = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /** Physical camera the back stream is bound to in telephoto mode; null = logical camera (HAL picks the lens). */
     @Volatile private var teleId: String? = null
@@ -151,6 +170,8 @@ class DualCamera(context: Context) {
                 chooseSize(f, DualConfig.FRONT_PREVIEW),
                 lensesOf(b),
                 if (hasFixedFps(f, 30)) listOf(30, 60).filter { hasFixedFps(b, it) } else emptyList(),
+                b.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) ?: Range(1f, 1f),
+                f.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) ?: Range(1f, 1f),
             )
         }
         error("no concurrent back+front camera pair on this device")
@@ -162,6 +183,7 @@ class DualCamera(context: Context) {
         this.fps = fps
         this.stabilize = stabilize
         this.onError = onError
+        rebindWide = plan.lenses.size == 2
         teleId = lensBinding(plan)
         openDevices(withFront = true, onReady)
     }
@@ -204,7 +226,8 @@ class DualCamera(context: Context) {
      */
     fun setTele(tele: Boolean, zoom: Float, onDone: () -> Unit) {
         handler.post {
-            teleId = if (tele) plan?.lenses?.lastOrNull()?.physicalId else null
+            // Leaving tele: back to the binding the zoom needs (the ultra-wide below 1x on [rebindWide] phones).
+            teleId = if (tele) plan?.lenses?.lastOrNull()?.physicalId else if (rebindWide) bindingFor(zoom) else null
             Log.d(TAG, "tele=$tele teleId=$teleId")
             backZoom = zoom
             closeDevices()
@@ -227,6 +250,26 @@ class DualCamera(context: Context) {
         }
     }
 
+    /** Zooms the front camera to [ratio] (its own CONTROL_ZOOM_RATIO); like [setBackZoom], safe at touch rate. */
+    fun setFrontZoom(ratio: Float) {
+        frontZoom = ratio
+        if (frontZoomPosted.getAndSet(true)) return
+        handler.post {
+            frontZoomPosted.set(false)
+            val b = frontBuilder ?: return@post
+            val s = frontSession ?: return@post
+            runCatching {
+                applyFrontZoom(b)
+                s.setRepeatingRequest(b.build(), frontCallback, handler)
+            }.onFailure { Log.w(TAG, "front zoom failed", it) }
+        }
+    }
+
+    private fun applyFrontZoom(b: CaptureRequest.Builder) {
+        val r = plan?.frontZoom ?: return
+        b.set(CaptureRequest.CONTROL_ZOOM_RATIO, r.clamp(frontZoom))
+    }
+
     fun close() {
         // Stale callbacks (a queued failure retry, a late onOpened) must not reopen anything after this.
         synchronized(this) { generation++ }
@@ -239,7 +282,7 @@ class DualCamera(context: Context) {
         runCatching { frontSession?.close() }
         runCatching { back?.close() }
         runCatching { front?.close() }
-        backSession = null; frontSession = null; back = null; front = null; backBuilder = null
+        backSession = null; frontSession = null; back = null; front = null; backBuilder = null; frontBuilder = null
         lastPhysicalId = null
         reported.clear()
     }
@@ -256,7 +299,14 @@ class DualCamera(context: Context) {
         val fail = { msg: String ->
             handler.post {
                 if (gen == generation) {
-                    if (stabilize && remaining > 0) {
+                    if (!rebindWide && teleId == null && backZoom < 1f && plan.lenses.size >= 2) {
+                        // The logical camera could not go below 1x with the front open: reach the ultra-wide by binding instead.
+                        Log.w(TAG, "failed at logical zoom $backZoom, switching to lens rebinding: $msg")
+                        rebindWide = true
+                        teleId = bindingFor(backZoom)
+                        closeDevices()
+                        openDevices(withFront, onReady)
+                    } else if (stabilize && remaining > 0) {
                         // Never came up with stabilization: retry once without it instead of failing.
                         Log.w(TAG, "start failed with stabilization, retrying without: $msg")
                         stabilize = false
@@ -282,7 +332,7 @@ class DualCamera(context: Context) {
             { backBuilder = it; applyZoom(it) }, backCallback, oneReady, fail, opened,
         )
         if (withFront) {
-            openOne(plan.frontId, surfaces.getValue(SourceType.SUB), null, { d, s -> front = d; frontSession = s }, {}, frontCallback, oneReady, fail, opened)
+            openOne(plan.frontId, surfaces.getValue(SourceType.SUB), null, { d, s -> front = d; frontSession = s }, { frontBuilder = it; applyFrontZoom(it) }, frontCallback, oneReady, fail, opened)
         }
     }
 
@@ -415,8 +465,17 @@ class DualCamera(context: Context) {
      * of that lens's native view, so the ratio is divided by the tele lens's own ratio (1.0 = native).
      */
     private fun applyZoom(b: CaptureRequest.Builder) {
-        val native = plan?.lenses?.firstOrNull { it.physicalId == teleId }?.ratio ?: 1f
-        b.set(CaptureRequest.CONTROL_ZOOM_RATIO, (backZoom / native).coerceAtLeast(1f))
+        val p = plan ?: return
+        val bound = p.lenses.firstOrNull { it.physicalId == teleId }
+        val ratio = when {
+            // Stream bound to one lens: the ratio is relative to that lens, which cannot zoom out.
+            bound != null -> (backZoom / bound.ratio).coerceAtLeast(1f)
+            // Pixel 5 class HAL: a logical zoom below 1x with the front open kills the device (see [rebindWide]).
+            rebindWide -> backZoom.coerceAtLeast(1f)
+            // The logical camera switches lenses itself (Pixel 8: ultra-wide below 1x, with the front open).
+            else -> backZoom
+        }
+        b.set(CaptureRequest.CONTROL_ZOOM_RATIO, p.backZoom.clamp(ratio))
     }
 
     /**
@@ -430,14 +489,15 @@ class DualCamera(context: Context) {
                 val pc = manager.getCameraCharacteristics(id)
                 val focal = pc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
                 val width = pc.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width
-                if (focal != null && width != null) id to focal / width else null
+                if (focal != null && width != null) Triple(id, focal / width, focal) else null
             }.getOrNull()
         }.sortedBy { it.second }
         if (lenses.size < 2) return emptyList()
-        val main = lenses[1].second
-        return lenses.map { (id, equiv) ->
-            val ratio = (equiv / main).coerceIn(range.lower, range.upper)
-            Lens(ratio, lensLabel(ratio), id)
+        val main = lenses[1]
+        return lenses.map { (id, equiv, focal) ->
+            val ratio = (equiv / main.second).coerceIn(range.lower, range.upper)
+            val crop = id != main.first && abs(focal - main.third) < main.third * 0.05f
+            Lens(ratio, lensLabel(ratio), id, optical = !crop)
         }
     }
 

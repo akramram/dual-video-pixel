@@ -76,6 +76,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var mainMax = 4f
     private var teleMin = 4f
     private var mainZoom = 1f
+    private var frontZoom = 1f
+    private var frontSlider: ZoomSlider? = null
+    private var zoomColumn: View? = null
     /** False until the mini window has been put in its first corner (after the controls are laid out). */
     private var miniPlaced = false
     private var teleZoom = 4f
@@ -158,7 +161,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         surfaceView.setOnTouchListener(::onPreviewTouch)
         root.addView(surfaceView)
         lensHolder = FrameLayout(this)
-        root.addView(lensHolder, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dpi(100f), Gravity.TOP))
+        root.addView(lensHolder, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dpi(150f), Gravity.TOP))
 
         // Top overlay: 1 file / 2 file switch when idle, timer while recording.
         typeToggle = SegmentedToggle(
@@ -313,7 +316,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun positionLens() {
         val bottom = minOf(surfaceView.layoutParams.height, panel.top.takeIf { it > 0 } ?: Int.MAX_VALUE)
         val lp = lensHolder.layoutParams as FrameLayout.LayoutParams
-        val top = bottom - dpi(112f)
+        val top = bottom - dpi(162f)
         if (lp.topMargin != top) {
             lp.topMargin = top
             lensHolder.layoutParams = lp
@@ -321,11 +324,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     /**
-     * Rear zoom controls over the bottom of the viewfinder. The slider always drives the main
-     * (ultra-wide to main) camera. The "Tele" button turns the front camera off and gives the
-     * telephoto its own slider; pressing it again brings the front camera back.
+     * Zoom controls over the bottom of the viewfinder: one slider per camera, always visible. The
+     * back slider covers the whole range and the lens changes on the way (the logical camera
+     * switches by itself; Pixel 5 class phones rebind the stream, see [rebindLens]). Only a real
+     * telephoto lens gets the "Tele" button, which turns the front camera off (the HAL does not
+     * allow that lens while the front camera is open).
      */
-    private fun showLenses(lenses: List<Lens>, cam: DualCamera) {
+    private fun showLenses(plan: CameraPlan, cam: DualCamera) {
+        val lenses = plan.lenses
         lensHolder.removeAllViews()
         teleMode = false
         teleSwitching = false
@@ -334,29 +340,63 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         teleChip = null
         teleStatus = null
         zoomSlider = null
-        // The first time, put the mini window in a corner clear of the controls (once they are laid out).
-        if (!miniPlaced) lensHolder.post {
-            if (!miniPlaced && scene.style.snap) setMini(snappedClear(scene.mini))
-            miniPlaced = true
-        }
-        if (lenses.size < 2) return
-        val hasTele = lenses.size >= 3
-        val tele = lenses.last()
-        mainMin = lenses.first().ratio
-        mainMax = if (hasTele) tele.ratio else 4f
-        teleMin = tele.ratio
+        frontSlider = null
+        zoomColumn = null
+        val tele = lenses.lastOrNull()?.takeIf { lenses.size >= 3 && it.optical && it.ratio > 1.5f }
+        val hasTele = tele != null
+        mainMin = lenses.firstOrNull()?.ratio ?: plan.backZoom.lower
+        mainMax = tele?.ratio ?: minOf(plan.backZoom.upper, TELE_MAX)
         mainZoom = 1f
-        teleZoom = tele.ratio
-        teleLensId = tele.physicalId
-
-        val slider = ZoomSlider(this) { z ->
-            // In tele mode the stream is the tele lens itself and the ratio is the logical zoom (min = tele native).
-            if (teleMode) teleZoom = z else mainZoom = z
-            cam.setBackZoom(z)
-            if (!hasTele && !teleMode) rebindLens(lenses, cam)
+        frontZoom = 1f
+        if (tele != null) {
+            teleMin = tele.ratio
+            teleZoom = tele.ratio
+            teleLensId = tele.physicalId
         }
-        zoomSlider = slider
-        applyZoomUi()
+
+        fun caption(text: String) = TextView(this).apply {
+            setTextColor(Color.WHITE); textSize = 13f; typeface = android.graphics.Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = pill(Palette.SCRIM, 24f, this@MainActivity)
+            setPadding(dpi(12f), 0, dpi(12f), 0)
+            minWidth = dpi(64f)
+            this.text = text
+        }
+        fun row(vararg views: View) = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            views.forEachIndexed { i, v ->
+                addView(v, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dpi(48f)).apply { if (i > 0) leftMargin = dpi(8f) })
+            }
+        }
+
+        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
+        if (plan.frontZoom.upper > plan.frontZoom.lower) {
+            val fs = ZoomSlider(this) { z -> frontZoom = z; cam.setFrontZoom(z) }
+            fs.configure(plan.frontZoom.lower, minOf(plan.frontZoom.upper, TELE_MAX), frontZoom, listOf(1f, 2f), getString(R.string.zoom_front))
+            frontSlider = fs
+            column.addView(row(caption(getString(R.string.camera_front)), fs))
+        }
+        if (mainMax > mainMin) {
+            val slider = ZoomSlider(this) { z ->
+                // In tele mode the stream is the tele lens itself and the ratio is the logical zoom (min = tele native).
+                if (teleMode) teleZoom = z else mainZoom = z
+                cam.setBackZoom(z)
+                if (cam.rebindWide && !teleMode) rebindLens(lenses, cam)
+            }
+            zoomSlider = slider
+            applyZoomUi()
+            val views = mutableListOf<View>(caption(getString(R.string.camera_back)), slider)
+            if (hasTele) {
+                val chip = GlyphChip(this@MainActivity, Glyph.TELE, getString(R.string.tele)).apply {
+                    contentDescription = getString(R.string.tele_desc)
+                    setOnClickListener { toggleTele(cam) }
+                }
+                teleChip = chip
+                views += chip
+            }
+            column.addView(row(*views.toTypedArray()), LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dpi(8f) })
+        }
 
         val status = TextView(this).apply {
             setTextColor(Color.WHITE); textSize = 13f; gravity = Gravity.CENTER
@@ -365,28 +405,20 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             visibility = View.GONE
         }
         teleStatus = status
-
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(slider)
-            if (hasTele) {
-                val chip = GlyphChip(this@MainActivity, Glyph.TELE, getString(R.string.tele)).apply {
-                    contentDescription = getString(R.string.tele_desc)
-                    setOnClickListener { toggleTele(cam) }
-                }
-                teleChip = chip
-                addView(chip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dpi(8f) })
-            }
-        }
         if (hasTele) {
             cam.onActivePhysical = { id -> ui.post { activeId = id; refreshTeleStatus() } }
         }
-        lensHolder.addView(row, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
-        lensHolder.addView(status, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dpi(56f) })
+        zoomColumn = column
+        lensHolder.addView(column, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
+        lensHolder.addView(status, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+        // The first time, put the mini window in a corner clear of the controls (once they are laid out).
+        if (!miniPlaced) column.post {
+            if (!miniPlaced && scene.style.snap) setMini(snappedClear(scene.mini))
+            miniPlaced = true
+        }
     }
 
-    /** Two-lens devices: keeps the back stream bound to the ultra-wide below 1x and the main lens from 1x (see [DualCamera.setLens]). */
+    /** Phones with [DualCamera.rebindWide]: keeps the back stream bound to the ultra-wide below 1x and the main lens from 1x (see [DualCamera.setLens]). */
     private fun rebindLens(lenses: List<Lens>, cam: DualCamera) {
         if (lensSwitching) return
         val want = cam.bindingFor(mainZoom)
@@ -438,6 +470,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 chip.isSelected = enter
                 chip.isClickable = true
                 slider.isEnabled = true
+                frontSlider?.isEnabled = !enter
+                frontSlider?.alpha = if (enter) 0.4f else 1f
                 applyZoomUi()
                 if (enter) refreshTeleStatus() else status.visibility = View.GONE
             }
@@ -545,7 +579,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     activeSettings = settings.copy(fps = fps)
                     recorders = MultiRecorderManager(applicationContext, activeSettings)
                     refreshSettingsChip()
-                    showLenses(plan.lenses, cam)
+                    showLenses(plan, cam)
                 }
                 gl.recordFps = fps
                 gl.sourceFps = plan.cameraFps(fps)
@@ -983,8 +1017,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun snappedClear(m: MiniWindow): MiniWindow {
         val h = surfaceView.height.takeIf { it > 0 } ?: return m.snapped(aspect)
         val top = (topBar.bottom.toFloat() / h).coerceIn(0f, 0.4f)
-        // The zoom slider row sits at the bottom of lensHolder.
-        val bottom = if (zoomSlider != null && lensHolder.height > 0) ((lensHolder.bottom - dpi(56f)).toFloat() / h).coerceIn(0.6f, 1f) else 1f
+        val col = zoomColumn
+        val bottom = if (col != null && col.height > 0) ((lensHolder.top + col.top).toFloat() / h).coerceIn(0.6f, 1f) else 1f
         return m.snapped(aspect, top, bottom)
     }
 

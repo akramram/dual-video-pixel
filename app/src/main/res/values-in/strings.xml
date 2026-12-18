@@ -61,4 +61,7 @@
     <string name="shape_rect">Persegi panjang</string>
     <string name="shape_square">Persegi</string>
     <string name="shape_circle">Lingkaran</string>
+    <string name="camera_back">Belakang</string>
+    <string name="camera_front">Depan</string>
+    <string name="zoom_front">Zoom kamera depan</string>
 </resources>

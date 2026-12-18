@@ -18,8 +18,9 @@ Record the **back and front cameras at the same time** on a Pixel phone, as one 
   - 24 fps = 30 fps stream with frames dropped on a fixed schedule (average exact, spacing uneven)
   - Only rates the device actually offers are shown
 - Video stabilization on both cameras (on by default, in the settings dialog): preview stabilization where the camera offers it, else standard video stabilization, else the optical stabilizer. The settings chip shows `EIS`, or `EIS ✕` when the back camera reports it off
-- Smooth zoom slider for the back camera (0.7x ultra-wide to 4x), and a separate **Tele** mode
-  - Tele turns the front camera off and binds the stream to the telephoto lens so zooming out never falls back to the main lens (the HAL does not allow the tele lens while the front camera is open)
+- One smooth zoom slider per camera. The back one runs from the ultra-wide to the top of the camera's zoom range and changes lens on the way; the front one uses the front camera's own range
+  - Phones with a telephoto lens also get a separate **Tele** mode: it turns the front camera off and binds the stream to the telephoto lens so zooming out never falls back to the main lens (the HAL does not allow the tele lens while the front camera is open)
+  - A crop mode of the main sensor (the Pixel 8 lists one as a third back camera) is not a telephoto lens and gets no Tele button
 - Videos are saved to `Movies/DualVideo` through MediaStore; the last video appears as a thumbnail
 - Follows the system language: English (default) and Indonesian (`values-in`). Strings live in `res/values*/strings.xml`
 
@@ -53,7 +54,7 @@ Not reproduced: Xiaomi vendor session modes, snapshot while recording, grid, rem
 | Device | Android | Checked |
 |---|---|---|
 | Pixel 6 Pro | 17 | Seen on screen in earlier builds: dual camera, Split / Stack / PiP preview, swap, pause/resume, 720p/1080p, 24/30/60 fps, zoom slider, Tele mode, English and Indonesian UI. Recorded output checked: 1 file in PiP (latest build, with audio), and 2 files in an earlier build. With the latest build only dual camera, Tele on/off and that 1-file PiP recording were repeated |
-| Pixel 8 | 17 | Stabilization: dual camera with stabilization on (both cameras report preview stabilization), 1-file recording. PiP gestures and every PiP look option, on screen. In 1-file recordings at 30 and 60 fps: square shape with rounded corners, and the window moving in even steps while recording |
+| Pixel 8 | 17 | Stabilization: dual camera with stabilization on (both cameras report preview stabilization), 1-file recording. PiP gestures and every PiP look option, on screen. In 1-file recordings at 30 and 60 fps: square shape with rounded corners, and the window moving in even steps while recording. Back zoom over the whole range (ultra-wide to 8x, lens change with the front camera open) and front zoom |
 | Pixel 5 | 14 | Dual camera (PiP), 1-file recording at 1080p, ultra-wide below 1x (back stream bound to the physical lens), thermal warning |
 
 Not tested on any other device. The recorded frames of Split and Stack in 1-file mode have not been checked. A Pixel 5 has no telephoto lens, so the Tele button does not appear there.

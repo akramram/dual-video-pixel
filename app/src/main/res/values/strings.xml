@@ -61,4 +61,7 @@
     <string name="shape_rect">Rectangle</string>
     <string name="shape_square">Square</string>
     <string name="shape_circle">Circle</string>
+    <string name="camera_back">Back</string>
+    <string name="camera_front">Front</string>
+    <string name="zoom_front">Front camera zoom</string>
 </resources>
