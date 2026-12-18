@@ -90,6 +90,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var settings = VideoSettings()
     private var activeSettings = VideoSettings()
     private var fpsOptions = listOf(30)
+    /** Stabilization mode the back camera reports; -1 until its first capture result. */
+    private var backStab = -1
+    private var frontStab = -1
 
     private val timer = object : Runnable {
         override fun run() {
@@ -371,7 +374,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     /** Two-lens devices: keeps the back stream bound to the ultra-wide below 1x and the main lens from 1x (see [DualCamera.setLens]). */
     private fun rebindLens(lenses: List<Lens>, cam: DualCamera) {
         if (lensSwitching) return
-        val want = (if (mainZoom < 1f) lenses.first() else lenses.last()).physicalId
+        val want = cam.bindingFor(mainZoom)
         if (want == cam.boundLens) return
         lensSwitching = true
         cam.setLens(want, mainZoom) {
@@ -502,6 +505,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         showMessage(getString(R.string.opening_camera))
         val gl = GlCompositor(settings.resolution.output).also { it.scene = scene }
         val cam = DualCamera(this)
+        backStab = -1
+        frontStab = -1
+        cam.onStabilization = { front, mode ->
+            ui.post {
+                if (camera === cam) {
+                    if (front) frontStab = mode else backStab = mode
+                    refreshSettingsChip()
+                }
+            }
+        }
         compositor = gl
         camera = cam
         recorders = null
@@ -523,7 +536,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 gl.sourceFps = plan.cameraFps(fps)
                 val sources = gl.start(surface, plan.specs())
                 cam.open(
-                    plan, sources, plan.cameraFps(fps),
+                    plan, sources, plan.cameraFps(fps), settings.stabilize,
                     onReady = { ui.post { cameraReady = true; shutter.isEnabled = !busy; hideMessage() } },
                     onError = { msg -> fail(msg) },
                 )
@@ -679,12 +692,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun loadSettings(): VideoSettings {
         val p = getSharedPreferences("video", MODE_PRIVATE)
         val res = Resolution.entries.firstOrNull { it.name == p.getString("resolution", null) } ?: Resolution.FHD
-        return VideoSettings(res, p.getInt("fps", 30))
+        return VideoSettings(res, p.getInt("fps", 30), p.getBoolean("stabilize", true))
     }
 
     private fun refreshSettingsChip() {
         val s = activeSettings
-        settingsChip.text = "${s.resolution.label} · ${s.fps}"
+        val eis = if (!s.stabilize) "" else if (backStab == 0) " · EIS ✕" else " · EIS"
+        settingsChip.text = "${s.resolution.label} · ${s.fps}$eis"
         settingsChip.contentDescription = getString(R.string.video_quality_desc, s.resolution.label, s.fps)
     }
 
@@ -693,6 +707,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (recorders?.isRecording == true || busy) return
         var res = activeSettings.resolution
         var fps = activeSettings.fps
+        var stab = activeSettings.stabilize
         fun label(text: String) = TextView(this).apply { setTextColor(Color.WHITE); textSize = 14f; text.also { this.text = it } }
         val resToggle = SegmentedToggle(
             this, Resolution.entries.map { it.label },
@@ -704,6 +719,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             fpsOptions.map { getString(R.string.fps_option_desc, it) },
         ) { fps = fpsOptions[it] }
         fpsToggle.select(fpsOptions.indexOf(fps).coerceAtLeast(0), false)
+        val stabLabels = listOf(getString(R.string.off), getString(R.string.on))
+        val stabToggle = SegmentedToggle(
+            this, stabLabels, stabLabels.map { getString(R.string.stabilization) + ": " + it },
+        ) { stab = it == 1 }
+        stabToggle.select(if (stab) 1 else 0, false)
+        fun modeName(m: Int) = if (m < 0) "–" else getString(when (m) { 0 -> R.string.off; DualCamera.STAB_PREVIEW -> R.string.stab_preview; else -> R.string.stab_video })
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = pill(0xFF1E1E1E.toInt(), 20f, this@MainActivity)
@@ -712,15 +733,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             addView(resToggle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dpi(8f) })
             addView(label(getString(R.string.frame_rate)), LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dpi(20f) })
             addView(fpsToggle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dpi(8f) })
+            addView(label(getString(R.string.stabilization)), LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dpi(20f) })
+            addView(stabToggle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dpi(8f) })
+            addView(label(getString(R.string.stab_status, modeName(backStab), modeName(frontStab))), LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dpi(8f) })
         }
         val dialog = android.app.Dialog(this)
         dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
         dialog.setContentView(box)
         dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
         dialog.setOnDismissListener {
-            if (res != activeSettings.resolution || fps != activeSettings.fps) {
-                settings = VideoSettings(res, fps)
-                getSharedPreferences("video", MODE_PRIVATE).edit().putString("resolution", res.name).putInt("fps", fps).apply()
+            if (res != activeSettings.resolution || fps != activeSettings.fps || stab != activeSettings.stabilize) {
+                settings = VideoSettings(res, fps, stab)
+                getSharedPreferences("video", MODE_PRIVATE).edit().putString("resolution", res.name).putInt("fps", fps).putBoolean("stabilize", stab).apply()
                 val h = surfaceHolder
                 if (h != null) {
                     stopPipeline()

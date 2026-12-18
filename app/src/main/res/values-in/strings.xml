@@ -46,4 +46,10 @@
     <string name="resolution_option_desc">Resolusi %1$s</string>
     <string name="frame_rate">Frame rate (fps)</string>
     <string name="fps_option_desc">%1$d frame per detik</string>
+    <string name="stabilization">Stabilisasi</string>
+    <string name="on">Aktif</string>
+    <string name="off">Mati</string>
+    <string name="stab_preview">penuh</string>
+    <string name="stab_video">dasar</string>
+    <string name="stab_status">Dilaporkan: belakang %1$s, depan %2$s</string>
 </resources>

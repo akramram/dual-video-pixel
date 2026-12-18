@@ -37,7 +37,7 @@ enum class Resolution(val label: String, val output: Size, val quality: Int) {
 }
 
 /** User-selected recording quality; [fps] is clamped to what both cameras offer before use. */
-data class VideoSettings(val resolution: Resolution = Resolution.FHD, val fps: Int = 30)
+data class VideoSettings(val resolution: Resolution = Resolution.FHD, val fps: Int = 30, val stabilize: Boolean = true)
 
 /** RenderSourceType: MAIN_SOURCE is the back camera, SUB_SOURCE the front camera. */
 enum class SourceType { MAIN, SUB }
