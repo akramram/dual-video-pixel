@@ -6,6 +6,14 @@ Record the **back and front cameras at the same time** on a Pixel phone, as one 
 - Min SDK 30, target/compile SDK 36
 - Tested on a **Pixel 6 Pro (Android 17)**, a **Pixel 5 (Android 14)** and a **Pixel 8 (Android 17)**, see [Tested](#tested). Other devices must expose a concurrent back + front camera pair (`CameraManager.getConcurrentCameraIds`).
 
+## Screenshots
+
+| PiP with frame and shadow | Circle, ultra-wide (0.6x) | Square, back zoom 3x | Settings | PiP options |
+|---|---|---|---|---|
+| <img src="docs/screenshots/pip.jpg" width="160" alt="PiP with frame and shadow"> | <img src="docs/screenshots/pip-circle-ultrawide.jpg" width="160" alt="Circle PiP over the ultra-wide picture"> | <img src="docs/screenshots/pip-square-zoom.jpg" width="160" alt="Square PiP, back camera at 3x"> | <img src="docs/screenshots/settings-stabilization.jpg" width="160" alt="Settings dialog with stabilization"> | <img src="docs/screenshots/pip-options.jpg" width="160" alt="PiP options dialog"> |
+
+Taken on a Pixel 8 with two still photos instead of the camera feed: [Bear Lake, August 2024](https://commons.wikimedia.org/wiki/File:Bear_Lake,_August_2024.jpg) and [A pure and female Boxer dog in Iran 11](https://commons.wikimedia.org/wiki/File:A_pure_and_female_Boxer_dog_in_Iran_11.jpg), both CC0, from Wikimedia Commons.
+
 ## Features
 
 - Three layouts: **Split** (Bagi), **Stack** (Tumpuk), **PiP** (default; drag the small window, pinch it to resize, throw it to snap to a corner, tap it to swap, double tap to restore its size)
