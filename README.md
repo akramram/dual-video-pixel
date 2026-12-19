@@ -1,6 +1,6 @@
 # Dual Video Pixel
 
-Record the **back and front cameras at the same time** on a Pixel phone, as one composited video or as two separate files. A from-scratch Android app (Kotlin, Camera2 + OpenGL ES, no third-party dependencies) that reproduces the *Dual Video* feature of the Xiaomi camera app.
+Record the **back and front cameras at the same time** on a Pixel phone, as one composited video or as two separate files. A from-scratch Android app (Kotlin, Camera2 + OpenGL ES, no third-party dependencies except the AI model for the floating-head cutout) that reproduces the *Dual Video* feature of the Xiaomi camera app.
 
 - Package: `com.kurulabs.dualvideopixel`
 - Min SDK 30, target/compile SDK 36
@@ -18,7 +18,8 @@ Taken on a Pixel 8 with two still photos instead of the camera feed: [Bear Lake,
 
 - Three layouts: **Split** (Bagi), **Stack** (Tumpuk), **PiP** (default; drag the small window, pinch it to resize, throw it to snap to a corner, tap it to swap, double tap to restore its size)
 - Swap which camera is the main one
-- PiP look, also in the recording: frame, shadow, rectangle / square / circle, snap to corners on or off, mirrored front camera. Tap the selected PiP chip to change it
+- PiP look, also in the recording: frame, shadow, rectangle / square / circle / cutout, snap to corners on or off, mirrored front camera. Tap the selected PiP chip to change it
+- Cutout PiP (floating head): the background around the person is removed, live and in the recording. The frame becomes an outline around the person and the shadow a halo. Segmentation runs on the phone with Google's [MediaPipe](https://ai.google.dev/edge/mediapipe/solutions/vision/image_segmenter) selfie segmenter (Apache 2.0, model in `app/src/main/assets`), the app's only third-party dependency. The cut-out picture keeps every frame and runs one frame behind the other camera, so its own mask is usually ready; a frame the segmenter skipped uses the latest mask before it
 - **1 file**: one 9:16 MP4 with the composed layout. **2 files**: one MP4 per camera (`_back`, `_front`)
 - Pause / resume without timestamp gaps
 - Resolution **720p / 1080p**, frame rate **24 / 30 / 60** (settings chip, top right)
@@ -62,7 +63,7 @@ Not reproduced: Xiaomi vendor session modes, snapshot while recording, grid, rem
 | Device | Android | Checked |
 |---|---|---|
 | Pixel 6 Pro | 17 | Seen on screen in earlier builds: dual camera, Split / Stack / PiP preview, swap, pause/resume, 720p/1080p, 24/30/60 fps, zoom slider, Tele mode, English and Indonesian UI. Recorded output checked: 1 file in PiP (latest build, with audio), and 2 files in an earlier build. With the latest build only dual camera, Tele on/off and that 1-file PiP recording were repeated |
-| Pixel 8 | 17 | Stabilization: dual camera with stabilization on (both cameras report preview stabilization), 1-file recording. PiP gestures and every PiP look option, on screen. In 1-file recordings at 30 and 60 fps: square shape with rounded corners, and the window moving in even steps while recording. Back zoom over the whole range (ultra-wide to 8x, lens change with the front camera open) and front zoom |
+| Pixel 8 | 17 | Stabilization: dual camera with stabilization on (both cameras report preview stabilization), 1-file recording. PiP gestures and every PiP look option, on screen. In 1-file recordings at 30 and 60 fps: square shape with rounded corners, and the window moving in even steps while recording. Cutout PiP on the front camera, on screen, in step with the picture when the phone moves fast, and in a 1-file recording. At 30 fps every frame is shown and about 80% have their own mask (the model takes about 20 ms a frame on the CPU; the GPU was slower, so the CPU is used). Back zoom over the whole range (ultra-wide to 8x, lens change with the front camera open) and front zoom |
 | Pixel 5 | 14 | Dual camera (PiP), 1-file recording at 1080p, ultra-wide below 1x (back stream bound to the physical lens), thermal warning |
 
 Not tested on any other device. The recorded frames of Split and Stack in 1-file mode have not been checked. A Pixel 5 has no telephoto lens, so the Tele button does not appear there.
@@ -72,6 +73,7 @@ Not tested on any other device. The recorded frames of Split and Stack in 1-file
 - Portrait only
 - Tele mode pauses the stream for about 0.5 to 1 s while the cameras are reopened, so a recording made across the switch has a short gap
 - Tele mode at 24/60 fps, 2-file mode at 720p and at 24/60 fps, switching lens while recording, long recordings, landscape and TalkBack have not been tested
+- Cutout PiP: segmentation takes about 20 ms a frame on a Pixel 8, so not every frame gets its own mask (about 80% at 30 fps, fewer at 60); the others reuse the latest one, which can trail fast movement a little. MediaPipe makes the APK much bigger: about 37 MB instead of 7 MB (debug build), even with its native libraries for 64-bit ARM only. Because of that, the app no longer installs on 32-bit ARM or x86 (emulators)
 - At 1080p60 some frames are dropped (measured about 55 to 60 fps)
 - On a hot phone (Pixel 5 at thermal status 2 or higher) the audio track can come out shorter than the video; the app shows a warning from status 2. Correlation measured, cause not proven
 

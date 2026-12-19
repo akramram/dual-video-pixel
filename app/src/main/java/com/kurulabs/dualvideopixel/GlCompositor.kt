@@ -42,7 +42,11 @@ data class RecordTarget(val surface: Surface, val source: SourceType?)
  * Deviation: Xiaomi gives each recorder its own RenderHandler thread and shared EGL context; this
  * uses one GL thread and one context with several window surfaces.
  */
-class GlCompositor(private val output: Size) {
+class GlCompositor(
+    private val output: Size,
+    /** Makes the person segmenter for the cutout PiP; called on the GL thread the first time a cutout is shown. */
+    private val newSegmenter: (onMask: (ByteArray, Int, Int) -> Unit) -> PersonSegmenter,
+) {
     private class Source(val spec: SourceSpec) {
         var texId = 0
         lateinit var texture: SurfaceTexture
@@ -139,6 +143,36 @@ class GlCompositor(private val output: Size) {
     private var uRadius = 0
     private var uBorder = 0
     private var uShadow = 0
+    private var uMask = 0
+    private var uCutout = 0
+    private var uFrame = 0
+
+    // Cutout PiP. Every frame of the mini window's source is copied, at the window's largest size,
+    // into a small ring of textures (frameTex). When the segmenter is free, the frame is also drawn
+    // small (MASK_W wide, the window's aspect), read back and segmented; the person mask comes back on
+    // another thread into its own ring (maskTex), tagged with the frame's time. The window shows the
+    // frame before the newest one, so its own mask is usually ready; a frame the segmenter skipped
+    // uses the latest mask before it. So the PiP keeps every frame, one frame late.
+    private var segmenter: PersonSegmenter? = null
+    private var segFbo = 0
+    private var segTex = 0
+    private var segW = 0
+    private var segH = 0
+    private var segPixels: ByteBuffer? = null
+    private var segBitmap: android.graphics.Bitmap? = null
+    @Volatile private var segSource: SourceType? = null
+    @Volatile private var segTs = 0L
+    private class Mask(val bytes: ByteArray, val w: Int, val h: Int, val source: SourceType?, val ts: Long)
+    private val pendingMask = java.util.concurrent.atomic.AtomicReference<Mask?>(null)
+    private val frameTex = IntArray(RING)
+    private val frameTs = LongArray(RING)
+    private var newestFrame = -1
+    private val maskTex = IntArray(RING)
+    private val maskTs = LongArray(RING)
+    private var copyW = 0
+    private var copyH = 0
+    /** The source the masks belong to; null when there is no usable mask. */
+    private var maskSource: SourceType? = null
 
     private val sources = HashMap<SourceType, Source>()
     private var recordSurfaces: List<RecordSurface> = emptyList()
@@ -169,6 +203,9 @@ class GlCompositor(private val output: Size) {
         uRadius = GLES20.glGetUniformLocation(program, "uRadius")
         uBorder = GLES20.glGetUniformLocation(program, "uBorder")
         uShadow = GLES20.glGetUniformLocation(program, "uShadow")
+        uMask = GLES20.glGetUniformLocation(program, "uMask")
+        uCutout = GLES20.glGetUniformLocation(program, "uCutout")
+        uFrame = GLES20.glGetUniformLocation(program, "uFrame")
         for (spec in specs) {
             val s = Source(spec)
             val ids = IntArray(1)
@@ -233,6 +270,11 @@ class GlCompositor(private val output: Size) {
                     GLES20.glDeleteTextures(1, intArrayOf(s.texId), 0)
                 }
                 sources.clear()
+                segmenter?.close()
+                segmenter = null
+                if (segFbo != 0) GLES20.glDeleteFramebuffers(1, intArrayOf(segFbo), 0)
+                val texs = (intArrayOf(segTex) + frameTex + maskTex).filter { it != 0 }.toIntArray()
+                if (texs.isNotEmpty()) GLES20.glDeleteTextures(texs.size, texs, 0)
                 if (program != 0) GLES20.glDeleteProgram(program)
                 program = 0
                 EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
@@ -255,6 +297,7 @@ class GlCompositor(private val output: Size) {
             s.texture.getTransformMatrix(s.matrix)
             s.timestampNs = s.texture.timestamp
             s.hasFrame = true
+            feedSegmenter(s)
             if (s.spec.type == SourceType.MAIN) render()
         } catch (e: RuntimeException) {
             Log.w(TAG, "frame dropped", e)
@@ -275,6 +318,127 @@ class GlCompositor(private val output: Size) {
         nextDueNs += gap
         if (nextDueNs < ts) nextDueNs = ts + gap
         return true
+    }
+
+    /** The source of the scene's cutout mini window, or null when there is none. */
+    private fun cutoutOf(scene: Scene): SourceType? =
+        if (frontEnabled && scene.mini.shape == PipShape.CUTOUT)
+            SourceType.entries.firstOrNull { scene.layoutOf(it) == LayoutType.MINI }
+        else null
+
+    /** Copies each new frame of the cutout's source and sends it to the segmenter when that is free. */
+    private fun feedSegmenter(s: Source) {
+        val scene = scene
+        val cut = cutoutOf(scene)
+        // Without a cutout the old frames and masks are dropped, so turning it on again never shows them.
+        if (cut == null && maskSource != null) {
+            maskSource = null
+            newestFrame = -1
+            frameTs.fill(0L)
+            maskTs.fill(0L)
+        }
+        if (cut != s.spec.type) return
+        val seg = segmenter ?: try {
+            newSegmenter { bytes, w, h -> pendingMask.set(Mask(bytes, w, h, segSource, segTs)) }.also { segmenter = it }
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "segmenter unavailable", e)
+            return
+        }
+        uploadMask()
+        // The window's aspect (RECT-like), so the mask maps straight onto it.
+        val aspect = output.width.toFloat() / output.height
+        val w = MASK_W
+        val h = (MASK_W / aspect).toInt()
+        if (w != segW || h != segH) allocSegTarget(w, h)
+        val mirror = scene.style.mirrorFront && s.spec.front
+        val slot = (newestFrame + 1) % RING
+        GLES20.glDisable(GLES20.GL_BLEND)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, segFbo)
+        GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, frameTex[slot], 0)
+        GLES20.glViewport(0, 0, copyW, copyH)
+        computeTexMatrix(s, aspect, mirror)
+        drawQuad(s, copyW / 2f, copyH / 2f, 0f, 0f, 0f, 0f, cut = null)
+        frameTs[slot] = s.timestampNs
+        newestFrame = slot
+        if (!seg.isBusy) {
+            GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, segTex, 0)
+            GLES20.glViewport(0, 0, w, h)
+            computeTexMatrix(s, aspect, mirror)
+            // Upside down, so the rows read back from the bottom come out top first.
+            Matrix.translateM(texMatrix, 0, 0f, 1f, 0f)
+            Matrix.scaleM(texMatrix, 0, 1f, -1f, 1f)
+            drawQuad(s, w / 2f, h / 2f, 0f, 0f, 0f, 0f, cut = null)
+            val px = segPixels!!
+            px.position(0)
+            GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, px)
+            px.position(0)
+            segBitmap!!.copyPixelsFromBuffer(px)
+            segSource = s.spec.type
+            segTs = s.timestampNs
+            seg.submit(segBitmap!!)
+        }
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+    }
+
+    private fun allocSegTarget(w: Int, h: Int) {
+        if (segFbo == 0) {
+            val ids = IntArray(1 + 2 * RING)
+            GLES20.glGenTextures(ids.size, ids, 0)
+            segFbo = IntArray(1).also { GLES20.glGenFramebuffers(1, it, 0) }[0]
+            segTex = ids[0]
+            ids.copyInto(frameTex, 0, 1, 1 + RING)
+            ids.copyInto(maskTex, 0, 1 + RING, 1 + 2 * RING)
+            // The largest the mini window gets on the recording.
+            copyW = (output.width * MiniWindow.MAX_SIZE).toInt()
+            copyH = (copyW * output.height.toFloat() / output.width).toInt()
+            for (t in ids) {
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, t)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+            }
+            for (t in frameTex) {
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, t)
+                GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, copyW, copyH, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+            }
+        }
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, segTex)
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+        segW = w
+        segH = h
+        segPixels = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
+        segBitmap = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+    }
+
+    /** Uploads the mask that came back since the last call, if any, over the oldest one. */
+    private fun uploadMask() {
+        val m = pendingMask.getAndSet(null) ?: return
+        if (segFbo == 0) return
+        val slot = maskTs.indices.minBy { maskTs[it] }
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTex[slot])
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, m.w, m.h, 0, GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, ByteBuffer.wrap(m.bytes))
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        maskTs[slot] = m.ts
+        maskSource = m.source
+    }
+
+    /**
+     * The frame copy and mask textures a cutout window of [type] shows now, or null before the first
+     * mask: the frame before the newest, with its own mask if there is one, else the latest mask
+     * made before it (else the oldest one there is).
+     */
+    private fun cutoutTextures(type: SourceType): IntArray? {
+        if (maskSource != type || newestFrame < 0) return null
+        val prev = (newestFrame + RING - 1) % RING
+        val f = if (frameTs[prev] != 0L) prev else newestFrame
+        val ts = frameTs[f]
+        val m = maskTs.indices.filter { maskTs[it] != 0L && maskTs[it] <= ts }.maxByOrNull { maskTs[it] }
+            ?: maskTs.indices.filter { maskTs[it] != 0L }.minByOrNull { maskTs[it] }
+            ?: return null
+        return intArrayOf(frameTex[f], maskTex[m])
     }
 
     private fun render() {
@@ -305,7 +469,11 @@ class GlCompositor(private val output: Size) {
     }
 
     /** How one source is drawn: its content rectangle and, for the mini window, its outline (pixels of that canvas). */
-    private class Draw(val source: Source, val rect: Rect, val radius: Float = 0f, val border: Float = 0f, val shadow: Float = 0f)
+    private class Draw(
+        val source: Source, val rect: Rect, val radius: Float = 0f, val border: Float = 0f, val shadow: Float = 0f,
+        /** Frame copy and mask textures of a cutout window (see [cutoutTextures]). */
+        val cut: IntArray? = null,
+    )
 
     private fun composite(scene: Scene, w: Int, h: Int): List<Draw> {
         if (!frontEnabled) {
@@ -324,14 +492,18 @@ class GlCompositor(private val output: Size) {
             // Sizes scale with the canvas width, so the preview shows exactly what is recorded.
             val style = scene.style
             val radius = if (scene.mini.shape == PipShape.CIRCLE) minOf(r.width(), r.height()) / 2f else w * CORNER
+            // Until its first mask arrives, a cutout window shows as a plain rounded rectangle.
+            val cut = if (scene.mini.shape == PipShape.CUTOUT) cutoutTextures(type) else null
             Draw(
                 s, r, radius,
                 border = if (style.frame) maxOf(1.5f, w * BORDER) else 0f,
                 shadow = if (style.shadow) w * SHADOW else 0f,
+                cut = cut,
             )
         }
 
     private fun drawScene(w: Int, h: Int, entries: List<Draw>, mirrorFront: Boolean) {
+        uploadMask()
         GLES20.glViewport(0, 0, w, h)
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
@@ -348,16 +520,29 @@ class GlCompositor(private val output: Size) {
         val pad = if (d.shadow > 0f) kotlin.math.ceil(d.shadow * 1.3f).toInt() else 0
         GLES20.glViewport(r.left - pad, canvasH - r.bottom - pad, r.width() + 2 * pad, r.height() + 2 * pad)
         computeTexMatrix(s, r.width().toFloat() / r.height(), mirrorFront && s.spec.front)
+        drawQuad(s, r.width() / 2f, r.height() / 2f, pad.toFloat(), d.radius, d.border, d.shadow, d.cut)
+    }
+
+    /** Draws [s] with the current [texMatrix] over the whole viewport; see the shaders for the rest. */
+    private fun drawQuad(s: Source, halfW: Float, halfH: Float, pad: Float, radius: Float, border: Float, shadow: Float, cut: IntArray?) {
         GLES20.glUseProgram(program)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, cut?.get(1) ?: 0)
+        GLES20.glUniform1i(uMask, 1)
+        GLES20.glUniform1f(uCutout, if (cut != null) 1f else 0f)
+        // The frame copy is bound only when it is read, never while it is being drawn into.
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, cut?.get(0) ?: 0)
+        GLES20.glUniform1i(uFrame, 2)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, s.texId)
         GLES20.glUniform1i(uTexture, 0)
         GLES20.glUniformMatrix4fv(uTexMatrix, 1, false, texMatrix, 0)
-        GLES20.glUniform2f(uHalf, r.width() / 2f, r.height() / 2f)
-        GLES20.glUniform1f(uPad, pad.toFloat())
-        GLES20.glUniform1f(uRadius, d.radius)
-        GLES20.glUniform1f(uBorder, d.border)
-        GLES20.glUniform1f(uShadow, d.shadow)
+        GLES20.glUniform2f(uHalf, halfW, halfH)
+        GLES20.glUniform1f(uPad, pad)
+        GLES20.glUniform1f(uRadius, radius)
+        GLES20.glUniform1f(uBorder, border)
+        GLES20.glUniform1f(uShadow, shadow)
         GLES20.glEnableVertexAttribArray(aPos)
         GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 0, quadPos)
         GLES20.glEnableVertexAttribArray(aTex)
@@ -501,6 +686,11 @@ class GlCompositor(private val output: Size) {
         private const val BORDER = 0.005f
         private const val SHADOW = 0.03f
 
+        /** Width of the frames sent to the segmenter (its model works at 256 x 256). */
+        private const val MASK_W = 144
+        /** Frame copies and masks kept for the cutout window. */
+        private const val RING = 3
+
         /** vPx: position in pixels from the centre of the content rectangle (y up); the quad extends uPad past it. */
         private const val VERTEX = """
             attribute vec4 aPos;
@@ -537,11 +727,45 @@ class GlCompositor(private val output: Size) {
             uniform float uRadius;
             uniform float uBorder;
             uniform float uShadow;
+            uniform sampler2D uMask;
+            uniform sampler2D uFrame;
+            uniform float uCutout;
             float box(vec2 p, vec2 b, float r) {
                 vec2 q = abs(p) - b + r;
                 return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
             }
+            // Person confidence at p (pixels from the centre), 0 outside the window; it fades out
+            // over the bottom of the window so a cut-off body ends softly.
+            float person(vec2 p) {
+                vec2 uv = (p + uHalf) / (2.0 * uHalf);
+                if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return 0.0;
+                return texture2D(uMask, vec2(uv.x, 1.0 - uv.y)).r * smoothstep(0.0, 0.12, uv.y);
+            }
+            // The highest (dilate) and the mean (blur) of the mask on a ring of radius r around p.
+            vec2 ring(vec2 p, float r) {
+                float hi = 0.0;
+                float sum = 0.0;
+                for (int i = 0; i < 8; i++) {
+                    float a = float(i) * 0.7853982;
+                    float m = person(p + r * vec2(cos(a), sin(a)));
+                    hi = max(hi, m);
+                    sum += m;
+                }
+                return vec2(hi, sum / 8.0);
+            }
             void main() {
+                if (uCutout > 0.5) {
+                    // Sticker: the person only, with the frame as an outline and the shadow as a halo.
+                    vec3 c = texture2D(uFrame, clamp((vPx + uHalf) / (2.0 * uHalf), 0.0, 1.0)).rgb;
+                    float a = smoothstep(0.35, 0.65, person(vPx));
+                    float o = a;
+                    if (uBorder > 0.0) o = max(a, smoothstep(0.35, 0.65, ring(vPx, uBorder * 1.5).x));
+                    vec3 col = c * a + vec3(1.0) * (o - a);
+                    float sh = 0.0;
+                    if (uShadow > 0.0) sh = 0.45 * smoothstep(0.05, 0.6, ring(vPx + vec2(0.0, uShadow * 0.25), uShadow * 0.6).y);
+                    gl_FragColor = vec4(col, o + (1.0 - o) * sh);
+                    return;
+                }
                 float d = box(vPx, uHalf, uRadius);
                 float inside = clamp(0.5 - d, 0.0, 1.0);
                 vec3 c = texture2D(uTexture, vTex).rgb;

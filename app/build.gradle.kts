@@ -17,12 +17,20 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "1.0"
+        // 64-bit ARM only: MediaPipe adds about 15 to 20 MB of native code per ABI. Phones with concurrent cameras are 64-bit, and emulators have none.
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
         }
+    }
+    // MediaPipe maps the segmentation model straight from the APK.
+    androidResources {
+        noCompress += "tflite"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
@@ -32,4 +40,6 @@ android {
 
 dependencies {
     implementation(libs.androidx.core.ktx)
+    // Person segmentation for the cutout PiP (the only third-party dependency).
+    implementation(libs.mediapipe.tasks.vision)
 }

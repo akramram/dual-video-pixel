@@ -552,7 +552,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         cameraReady = false
         shutter.isEnabled = false
         showMessage(getString(R.string.opening_camera))
-        val gl = GlCompositor(settings.resolution.output).also { it.setScene(scene) }
+        val gl = GlCompositor(settings.resolution.output) { onMask -> PersonSegmenter(this, onMask) }.also { it.setScene(scene) }
         val cam = DualCamera(this)
         backStab = -1
         frontStab = -1
@@ -844,7 +844,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             getString(R.string.pip_snap) to onOff(getString(R.string.pip_snap), scene.style.snap) { setPipStyle(scene.style.copy(snap = it), scene.mini.shape) },
             getString(R.string.pip_mirror) to onOff(getString(R.string.pip_mirror), scene.style.mirrorFront) { setPipStyle(scene.style.copy(mirrorFront = it), scene.mini.shape) },
             getString(R.string.pip_shape) to run {
-                val labels = listOf(getString(R.string.shape_rect), getString(R.string.shape_square), getString(R.string.shape_circle))
+                val labels = listOf(
+                    getString(R.string.shape_rect), getString(R.string.shape_square), getString(R.string.shape_circle), getString(R.string.shape_cutout),
+                )
                 SegmentedToggle(this, labels, labels.map { getString(R.string.pip_shape) + ": " + it }) {
                     setPipStyle(scene.style, PipShape.entries[it])
                 }.apply { select(scene.mini.shape.ordinal, false) }
