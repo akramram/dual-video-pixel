@@ -46,4 +46,22 @@
     <string name="resolution_option_desc">Resolution %1$s</string>
     <string name="frame_rate">Frame rate (fps)</string>
     <string name="fps_option_desc">%1$d frames per second</string>
+    <string name="stabilization">Stabilization</string>
+    <string name="on">On</string>
+    <string name="off">Off</string>
+    <string name="stab_preview">full</string>
+    <string name="stab_video">basic</string>
+    <string name="stab_status">Reported: back %1$s, front %2$s</string>
+    <string name="pip_section">Picture-in-picture</string>
+    <string name="pip_frame">Frame</string>
+    <string name="pip_shadow">Shadow</string>
+    <string name="pip_snap">Snap to corners</string>
+    <string name="pip_mirror">Mirror front camera</string>
+    <string name="pip_shape">Shape</string>
+    <string name="shape_rect">Rectangle</string>
+    <string name="shape_square">Square</string>
+    <string name="shape_circle">Circle</string>
+    <string name="camera_back">Back</string>
+    <string name="camera_front">Front</string>
+    <string name="zoom_front">Front camera zoom</string>
 </resources>
