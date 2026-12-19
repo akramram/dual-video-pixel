@@ -146,6 +146,7 @@ class GlCompositor(
     private var uMask = 0
     private var uCutout = 0
     private var uFrame = 0
+    private var uGuide = 0
 
     // Cutout PiP. Every frame of the mini window's source is copied, at the window's largest size,
     // into a small ring of textures (frameTex). When the segmenter is free, the frame is also drawn
@@ -205,6 +206,7 @@ class GlCompositor(
         uShadow = GLES20.glGetUniformLocation(program, "uShadow")
         uMask = GLES20.glGetUniformLocation(program, "uMask")
         uCutout = GLES20.glGetUniformLocation(program, "uCutout")
+        uGuide = GLES20.glGetUniformLocation(program, "uGuide")
         uFrame = GLES20.glGetUniformLocation(program, "uFrame")
         for (spec in specs) {
             val s = Source(spec)
@@ -464,7 +466,7 @@ class GlCompositor(
         if (display == EGL14.EGL_NO_DISPLAY || previewEgl == EGL14.EGL_NO_SURFACE) return
         makeCurrent(previewEgl)
         val scene = scene
-        drawScene(previewW, previewH, composite(scene, previewW, previewH), scene.style.mirrorFront)
+        drawScene(previewW, previewH, composite(scene, previewW, previewH, preview = true), scene.style.mirrorFront)
         EGL14.eglSwapBuffers(display, previewEgl)
     }
 
@@ -473,17 +475,20 @@ class GlCompositor(
         val source: Source, val rect: Rect, val radius: Float = 0f, val border: Float = 0f, val shadow: Float = 0f,
         /** Frame copy and mask textures of a cutout window (see [cutoutTextures]). */
         val cut: IntArray? = null,
+        /** Width of the dashed guide along the window's edge (cutout, preview only); 0 = none. */
+        val guide: Float = 0f,
     )
 
-    private fun composite(scene: Scene, w: Int, h: Int): List<Draw> {
+    /** [preview]: the on-screen picture, which also shows guides that are never recorded. */
+    private fun composite(scene: Scene, w: Int, h: Int, preview: Boolean = false): List<Draw> {
         if (!frontEnabled) {
             val main = sources[SourceType.MAIN]?.takeIf { it.hasFrame } ?: return emptyList()
             return listOf(Draw(main, Rect(0, 0, w, h)))
         }
-        return compositeDual(scene, w, h)
+        return compositeDual(scene, w, h, preview)
     }
 
-    private fun compositeDual(scene: Scene, w: Int, h: Int): List<Draw> =
+    private fun compositeDual(scene: Scene, w: Int, h: Int, preview: Boolean): List<Draw> =
         SceneLayout.drawOrder(scene).mapNotNull { type ->
             val s = sources[type]?.takeIf { it.hasFrame } ?: return@mapNotNull null
             val layout = scene.layoutOf(type)
@@ -499,6 +504,8 @@ class GlCompositor(
                 border = if (style.frame) maxOf(1.5f, w * BORDER) else 0f,
                 shadow = if (style.shadow) w * SHADOW else 0f,
                 cut = cut,
+                // On screen only: a dashed line where the cut-out camera picture ends, so the person can see how far they can move.
+                guide = if (preview && cut != null) maxOf(1.5f, w * GUIDE) else 0f,
             )
         }
 
@@ -520,16 +527,17 @@ class GlCompositor(
         val pad = if (d.shadow > 0f) kotlin.math.ceil(d.shadow * 1.3f).toInt() else 0
         GLES20.glViewport(r.left - pad, canvasH - r.bottom - pad, r.width() + 2 * pad, r.height() + 2 * pad)
         computeTexMatrix(s, r.width().toFloat() / r.height(), mirrorFront && s.spec.front)
-        drawQuad(s, r.width() / 2f, r.height() / 2f, pad.toFloat(), d.radius, d.border, d.shadow, d.cut)
+        drawQuad(s, r.width() / 2f, r.height() / 2f, pad.toFloat(), d.radius, d.border, d.shadow, d.cut, d.guide)
     }
 
     /** Draws [s] with the current [texMatrix] over the whole viewport; see the shaders for the rest. */
-    private fun drawQuad(s: Source, halfW: Float, halfH: Float, pad: Float, radius: Float, border: Float, shadow: Float, cut: IntArray?) {
+    private fun drawQuad(s: Source, halfW: Float, halfH: Float, pad: Float, radius: Float, border: Float, shadow: Float, cut: IntArray?, guide: Float = 0f) {
         GLES20.glUseProgram(program)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, cut?.get(1) ?: 0)
         GLES20.glUniform1i(uMask, 1)
         GLES20.glUniform1f(uCutout, if (cut != null) 1f else 0f)
+        GLES20.glUniform1f(uGuide, guide)
         // The frame copy is bound only when it is read, never while it is being drawn into.
         GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, cut?.get(0) ?: 0)
@@ -685,6 +693,7 @@ class GlCompositor(
         private const val CORNER = 0.03f
         private const val BORDER = 0.005f
         private const val SHADOW = 0.03f
+        private const val GUIDE = 0.0025f
 
         /** Width of the frames sent to the segmenter (its model works at 256 x 256). */
         private const val MASK_W = 144
@@ -730,6 +739,7 @@ class GlCompositor(
             uniform sampler2D uMask;
             uniform sampler2D uFrame;
             uniform float uCutout;
+            uniform float uGuide;
             float box(vec2 p, vec2 b, float r) {
                 vec2 q = abs(p) - b + r;
                 return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
@@ -763,7 +773,17 @@ class GlCompositor(
                     vec3 col = c * a + vec3(1.0) * (o - a);
                     float sh = 0.0;
                     if (uShadow > 0.0) sh = 0.45 * smoothstep(0.05, 0.6, ring(vPx + vec2(0.0, uShadow * 0.25), uShadow * 0.6).y);
-                    gl_FragColor = vec4(col, o + (1.0 - o) * sh);
+                    float alpha = o + (1.0 - o) * sh;
+                    if (uGuide > 0.0) {
+                        // Dashed line just inside the window's edge, drawn over the sticker.
+                        float dEdge = box(vPx, uHalf, uRadius);
+                        float line = 1.0 - smoothstep(uGuide * 0.5, uGuide * 0.5 + 1.0, abs(dEdge + uGuide));
+                        float dash = step(0.5, fract((vPx.x + vPx.y) / (uGuide * 8.0)));
+                        float g = 0.55 * line * dash;
+                        col = vec3(g) + col * (1.0 - g);
+                        alpha = g + alpha * (1.0 - g);
+                    }
+                    gl_FragColor = vec4(col, alpha);
                     return;
                 }
                 float d = box(vPx, uHalf, uRadius);
