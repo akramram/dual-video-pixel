@@ -79,6 +79,16 @@ class DualCamera(context: Context) {
     private var onError: (String) -> Unit = {}
     @Volatile private var fps = 30
 
+    /** Stabilization currently requested; cleared if the HAL refuses to start with it. */
+    @Volatile private var stabilize = false
+
+    /** Bumped on every (re)open so late callbacks of closed devices are ignored. */
+    @Volatile private var generation = 0
+    private val reported = java.util.concurrent.ConcurrentHashMap<Boolean, Int>()
+
+    /** Called (camera thread) with (front, mode) when the stabilization mode in the capture results changes. */
+    @Volatile var onStabilization: ((Boolean, Int) -> Unit)? = null
+
     private var back: CameraDevice? = null
     private var front: CameraDevice? = null
     private var backSession: CameraCaptureSession? = null
@@ -96,12 +106,26 @@ class DualCamera(context: Context) {
 
     private val backCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+            reportStabilization(false, result)
             val id = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
             if (id != lastPhysicalId) {
                 lastPhysicalId = id
                 Log.d(TAG, "active rear physical camera: $id")
                 onActivePhysical?.invoke(id)
             }
+        }
+    }
+
+    private val frontCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) =
+            reportStabilization(true, result)
+    }
+
+    private fun reportStabilization(front: Boolean, result: CaptureResult) {
+        val mode = result.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE) ?: CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+        if (reported.put(front, mode) != mode) {
+            Log.i(TAG, "stabilization front=$front mode=$mode ois=${result.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE)}")
+            onStabilization?.invoke(front, mode)
         }
     }
 
@@ -132,10 +156,11 @@ class DualCamera(context: Context) {
         error("no concurrent back+front camera pair on this device")
     }
 
-    fun open(plan: CameraPlan, surfaces: Map<SourceType, Surface>, fps: Int, onReady: () -> Unit, onError: (String) -> Unit) {
+    fun open(plan: CameraPlan, surfaces: Map<SourceType, Surface>, fps: Int, stabilize: Boolean, onReady: () -> Unit, onError: (String) -> Unit) {
         this.plan = plan
         this.surfaces = surfaces
         this.fps = fps
+        this.stabilize = stabilize
         this.onError = onError
         teleId = lensBinding(plan)
         openDevices(withFront = true, onReady)
@@ -150,10 +175,20 @@ class DualCamera(context: Context) {
      * bound to a physical lens works. These devices bind the stream to the main lens and switch to the
      * ultra-wide by restarting the back session ([setLens]).
      */
-    private fun lensBinding(plan: CameraPlan) = if (plan.lenses.size == 2) plan.lenses.last().physicalId else null
+    private fun lensBinding(plan: CameraPlan) = if (plan.lenses.size == 2 && !stabilize) plan.lenses.last().physicalId else null
+
+    /**
+     * Binding for zoom [ratio] on a two-lens device. With stabilization on, the main lens is reached
+     * through the logical camera (never asked to zoom below 1x, see [applyZoom]): request settings
+     * such as stabilization are only guaranteed there, not on a stream bound to a physical lens.
+     */
+    fun bindingFor(ratio: Float): String? {
+        val p = plan ?: return null
+        return if (ratio < 1f) p.lenses.first().physicalId else lensBinding(p)
+    }
 
     /** Rebinds the back stream to physical lens [physicalId] with the front camera open; the stream pauses while the sessions restart. */
-    fun setLens(physicalId: String, zoom: Float, onDone: () -> Unit) {
+    fun setLens(physicalId: String?, zoom: Float, onDone: () -> Unit) {
         handler.post {
             teleId = physicalId
             backZoom = zoom
@@ -193,6 +228,8 @@ class DualCamera(context: Context) {
     }
 
     fun close() {
+        // Stale callbacks (a queued failure retry, a late onOpened) must not reopen anything after this.
+        synchronized(this) { generation++ }
         closeDevices()
         thread.quitSafely()
     }
@@ -204,17 +241,35 @@ class DualCamera(context: Context) {
         runCatching { front?.close() }
         backSession = null; frontSession = null; back = null; front = null; backBuilder = null
         lastPhysicalId = null
+        reported.clear()
     }
 
     @SuppressLint("MissingPermission")
     private fun openDevices(withFront: Boolean, onReady: () -> Unit) {
         val plan = plan ?: return
+        val gen = synchronized(this) { ++generation }
         var remaining = if (withFront) 2 else 1
         val oneReady = {
             val left = synchronized(this) { --remaining }
             if (left == 0) onReady()
         }
-        val fail = { msg: String -> onError(msg) }
+        val fail = { msg: String ->
+            handler.post {
+                if (gen == generation) {
+                    if (stabilize && remaining > 0) {
+                        // Never came up with stabilization: retry once without it instead of failing.
+                        Log.w(TAG, "start failed with stabilization, retrying without: $msg")
+                        stabilize = false
+                        if (teleId == null) teleId = lensBinding(plan)
+                        closeDevices()
+                        openDevices(withFront, onReady)
+                    } else {
+                        onError(msg)
+                    }
+                }
+            }
+            Unit
+        }
         // Some HALs (Pixel 5) reject a concurrent open if any session is already configured,
         // so sessions start only once every camera of the pair is open.
         val starters = mutableListOf<() -> Unit>()
@@ -227,7 +282,7 @@ class DualCamera(context: Context) {
             { backBuilder = it; applyZoom(it) }, backCallback, oneReady, fail, opened,
         )
         if (withFront) {
-            openOne(plan.frontId, surfaces.getValue(SourceType.SUB), null, { d, s -> front = d; frontSession = s }, {}, null, oneReady, fail, opened)
+            openOne(plan.frontId, surfaces.getValue(SourceType.SUB), null, { d, s -> front = d; frontSession = s }, {}, frontCallback, oneReady, fail, opened)
         }
     }
 
@@ -243,10 +298,17 @@ class DualCamera(context: Context) {
         fail: (String) -> Unit,
         opened: (() -> Unit) -> Unit,
     ) {
+        // Called from openDevices on the camera thread right after it bumped the generation.
+        val gen = generation
         manager.openCamera(id, executor, object : CameraDevice.StateCallback() {
             override fun onOpened(camera: CameraDevice) {
+                if (gen != generation) {
+                    // Closed or reopened while this open was in flight.
+                    camera.close()
+                    return
+                }
                 store(camera, null)
-                opened { createSession(camera, id, surface, physicalId, tune, { store(camera, it) }, callback, ready, fail) }
+                opened { createSession(camera, id, surface, physicalId, tune, { store(camera, it) }, callback, ready, fail, gen) }
             }
 
             override fun onDisconnected(camera: CameraDevice) {
@@ -272,21 +334,30 @@ class DualCamera(context: Context) {
         callback: CameraCaptureSession.CaptureCallback?,
         ready: () -> Unit,
         fail: (String) -> Unit,
+        gen: Int,
     ) {
+        /** The request settings shared by the session parameters and the repeating request. */
+        fun request() = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+            // The front camera tops out at 30; at 60 the compositor redraws the front's last frame.
+            val streamFps = if (id == plan?.frontId) minOf(fps, 30) else fps
+            set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(streamFps, streamFps))
+            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+            applyStabilization(this, id)
+        }
         val cfg = SessionConfiguration(
             SessionConfiguration.SESSION_REGULAR,
             listOf(OutputConfiguration(surface).apply { if (physicalId != null) setPhysicalCameraId(physicalId) }),
             executor,
             object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
+                    if (gen != generation) {
+                        session.close()
+                        return
+                    }
                     store(session)
                     try {
-                        val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                        val builder = request().apply {
                             addTarget(surface)
-                            // The front camera tops out at 30; at 60 the compositor redraws the front's last frame.
-                            val streamFps = if (id == plan?.frontId) minOf(fps, 30) else fps
-                            set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(streamFps, streamFps))
-                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                             tune(this)
                         }
                         session.setRepeatingRequest(builder.build(), callback, handler)
@@ -300,9 +371,40 @@ class DualCamera(context: Context) {
             },
         )
         try {
+            // Where the HAL lists stabilization as a session key, switching it after configuration would
+            // restart the pipeline. The parameters match the repeating request (fps included) so the first
+            // request does not force a reconfigure either.
+            val keys = manager.getCameraCharacteristics(id).availableSessionKeys.orEmpty()
+            if (stabilize && CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE in keys) {
+                cfg.sessionParameters = request().build()
+            }
             camera.createCaptureSession(cfg)
         } catch (e: Exception) {
             fail("camera $id createCaptureSession failed: $e")
+        }
+    }
+
+    /**
+     * Picks the best stabilization the camera lists. The only output here is a SurfaceTexture, which
+     * the HAL sees as a preview stream, so PREVIEW_STABILIZATION (all streams) is preferred over ON
+     * (guaranteed for video streams only). Without either, falls back to the optical stabilizer;
+     * with them OIS stays at the template default, since the HAL coordinates both.
+     */
+    private fun applyStabilization(b: CaptureRequest.Builder, id: String) {
+        val c = manager.getCameraCharacteristics(id)
+        val modes = c.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: intArrayOf()
+        val mode = when {
+            !stabilize -> CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+            STAB_PREVIEW in modes -> STAB_PREVIEW
+            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON in modes -> CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+            else -> CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+        }
+        b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, mode)
+        if (stabilize && mode == CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF) {
+            val ois = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: intArrayOf()
+            if (CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON in ois) {
+                b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+            }
         }
     }
 
@@ -360,5 +462,7 @@ class DualCamera(context: Context) {
 
     companion object {
         private const val TAG = "DualCamera"
+        /** CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION (API 33); only used if the camera lists it. */
+        const val STAB_PREVIEW = 2
     }
 }

@@ -46,4 +46,19 @@
     <string name="resolution_option_desc">Resolusi %1$s</string>
     <string name="frame_rate">Frame rate (fps)</string>
     <string name="fps_option_desc">%1$d frame per detik</string>
+    <string name="stabilization">Stabilisasi</string>
+    <string name="on">Aktif</string>
+    <string name="off">Mati</string>
+    <string name="stab_preview">penuh</string>
+    <string name="stab_video">dasar</string>
+    <string name="stab_status">Dilaporkan: belakang %1$s, depan %2$s</string>
+    <string name="pip_section">Gambar dalam gambar</string>
+    <string name="pip_frame">Bingkai</string>
+    <string name="pip_shadow">Bayangan</string>
+    <string name="pip_snap">Tempel ke sudut</string>
+    <string name="pip_mirror">Cerminkan kamera depan</string>
+    <string name="pip_shape">Bentuk</string>
+    <string name="shape_rect">Persegi panjang</string>
+    <string name="shape_square">Persegi</string>
+    <string name="shape_circle">Lingkaran</string>
 </resources>

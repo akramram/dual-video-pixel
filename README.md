@@ -4,18 +4,20 @@ Record the **back and front cameras at the same time** on a Pixel phone, as one 
 
 - Package: `com.kurulabs.dualvideopixel`
 - Min SDK 30, target/compile SDK 36
-- Tested on a **Pixel 6 Pro (Android 17)** and a **Pixel 5 (Android 14)**, see [Tested](#tested). Other devices must expose a concurrent back + front camera pair (`CameraManager.getConcurrentCameraIds`).
+- Tested on a **Pixel 6 Pro (Android 17)**, a **Pixel 5 (Android 14)** and a **Pixel 8 (Android 17)**, see [Tested](#tested). Other devices must expose a concurrent back + front camera pair (`CameraManager.getConcurrentCameraIds`).
 
 ## Features
 
-- Three layouts: **Split** (Bagi), **Stack** (Tumpuk), **PiP** (default; drag the small window, tap it to swap)
+- Three layouts: **Split** (Bagi), **Stack** (Tumpuk), **PiP** (default; drag the small window, pinch it to resize, throw it to snap to a corner, tap it to swap, double tap to restore its size)
 - Swap which camera is the main one
+- PiP look, also in the recording: frame, shadow, rectangle / square / circle, snap to corners on or off, mirrored front camera. Tap the selected PiP chip to change it
 - **1 file**: one 9:16 MP4 with the composed layout. **2 files**: one MP4 per camera (`_back`, `_front`)
 - Pause / resume without timestamp gaps
 - Resolution **720p / 1080p**, frame rate **24 / 30 / 60** (settings chip, top right)
   - 60 fps = back camera at 60, front camera at 30 (its HAL maximum); the front picture is redrawn at 60
   - 24 fps = 30 fps stream with frames dropped on a fixed schedule (average exact, spacing uneven)
   - Only rates the device actually offers are shown
+- Video stabilization on both cameras (on by default, in the settings dialog): preview stabilization where the camera offers it, else standard video stabilization, else the optical stabilizer. The settings chip shows `EIS`, or `EIS ✕` when the back camera reports it off
 - Smooth zoom slider for the back camera (0.7x ultra-wide to 4x), and a separate **Tele** mode
   - Tele turns the front camera off and binds the stream to the telephoto lens so zooming out never falls back to the main lens (the HAL does not allow the tele lens while the front camera is open)
 - Videos are saved to `Movies/DualVideo` through MediaStore; the last video appears as a thumbnail
@@ -44,13 +46,14 @@ Source files are in `app/src/main/java/com/kurulabs/dualvideopixel/`: `DualCamer
 
 The feature set was derived by analysing the public Xiaomi camera APK (`com.android.camera` 4.5.002570.0) with [REA](https://github.com/morluto/rea). Findings, what was observed versus inferred, and what was **not** reproduced are in [`docs/REA-FINDINGS.md`](docs/REA-FINDINGS.md). No Xiaomi code or assets are included; this is an independent implementation.
 
-Not reproduced: Xiaomi vendor session modes, snapshot while recording, grid, remote camera, H.265, front-camera mirroring.
+Not reproduced: Xiaomi vendor session modes, snapshot while recording, grid, remote camera, H.265.
 
 ## Tested
 
 | Device | Android | Checked |
 |---|---|---|
 | Pixel 6 Pro | 17 | Seen on screen in earlier builds: dual camera, Split / Stack / PiP preview, swap, pause/resume, 720p/1080p, 24/30/60 fps, zoom slider, Tele mode, English and Indonesian UI. Recorded output checked: 1 file in PiP (latest build, with audio), and 2 files in an earlier build. With the latest build only dual camera, Tele on/off and that 1-file PiP recording were repeated |
+| Pixel 8 | 17 | Stabilization: dual camera with stabilization on (both cameras report preview stabilization), 1-file recording. PiP gestures and every PiP look option, on screen. In 1-file recordings at 30 and 60 fps: square shape with rounded corners, and the window moving in even steps while recording |
 | Pixel 5 | 14 | Dual camera (PiP), 1-file recording at 1080p, ultra-wide below 1x (back stream bound to the physical lens), thermal warning |
 
 Not tested on any other device. The recorded frames of Split and Stack in 1-file mode have not been checked. A Pixel 5 has no telephoto lens, so the Tele button does not appear there.

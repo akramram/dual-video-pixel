@@ -57,7 +57,54 @@ class GlCompositor(private val output: Size) {
     private val thread = HandlerThread("dual-gl").apply { start() }
     private val handler = Handler(thread.looper)
 
+    /** The latest scene: what the preview shows. */
     @Volatile var scene: Scene = Scene()
+        private set
+    private val redrawPending = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** Recent scenes with the time (System.nanoTime) each was set, oldest first; see [sceneAt]. */
+    private class Timed(val ns: Long, val scene: Scene)
+    private val history = ArrayDeque<Timed>()
+
+    /**
+     * Sets the scene that holds from [atNs] (System.nanoTime clock: a touch's event time, an animation
+     * frame's time). The preview is redrawn at once from the last camera frames, so a dragged mini
+     * window moves at display rate; the preview surface never blocks (swap interval 0), so these
+     * redraws cannot delay recorded frames. Recorded frames use [sceneAt] their capture time.
+     */
+    fun setScene(s: Scene, atNs: Long = System.nanoTime()) {
+        synchronized(history) {
+            while (history.isNotEmpty() && history.last().ns >= atNs) history.removeLast()
+            history.addLast(Timed(atNs, s))
+            while (history.size > 2 && history[1].ns < atNs - HISTORY_NS) history.removeFirst()
+        }
+        scene = s
+        if (redrawPending.compareAndSet(false, true)) handler.post {
+            redrawPending.set(false)
+            try {
+                drawPreview()
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "preview redraw failed", e)
+            }
+        }
+    }
+
+    /**
+     * The scene at time [ns]: the mini window interpolated between the scenes set around it, so a
+     * moving window advances in even steps from one recorded frame to the next and matches what the
+     * cameras saw at that moment. Everything else comes from the scene in force at [ns].
+     */
+    private fun sceneAt(ns: Long): Scene = synchronized(history) {
+        val i = history.indexOfLast { it.ns <= ns }
+        if (i < 0) return history.firstOrNull()?.scene ?: scene
+        val a = history[i]
+        val b = history.getOrNull(i + 1) ?: return a.scene
+        if (a.scene.mini.shape != b.scene.mini.shape) return a.scene
+        val t = (ns - a.ns).toFloat() / (b.ns - a.ns)
+        val m = a.scene.mini
+        val n = b.scene.mini
+        a.scene.copy(mini = m.copy(cx = m.cx + (n.cx - m.cx) * t, cy = m.cy + (n.cy - m.cy) * t, size = m.size + (n.size - m.size) * t))
+    }
 
     /**
      * False while the front camera is off (telephoto mode): the composite shows the back camera
@@ -87,6 +134,11 @@ class GlCompositor(private val output: Size) {
     private var aTex = 0
     private var uTexMatrix = 0
     private var uTexture = 0
+    private var uHalf = 0
+    private var uPad = 0
+    private var uRadius = 0
+    private var uBorder = 0
+    private var uShadow = 0
 
     private val sources = HashMap<SourceType, Source>()
     private var recordSurfaces: List<RecordSurface> = emptyList()
@@ -112,6 +164,11 @@ class GlCompositor(private val output: Size) {
         aTex = GLES20.glGetAttribLocation(program, "aTex")
         uTexMatrix = GLES20.glGetUniformLocation(program, "uTexMatrix")
         uTexture = GLES20.glGetUniformLocation(program, "uTexture")
+        uHalf = GLES20.glGetUniformLocation(program, "uHalf")
+        uPad = GLES20.glGetUniformLocation(program, "uPad")
+        uRadius = GLES20.glGetUniformLocation(program, "uRadius")
+        uBorder = GLES20.glGetUniformLocation(program, "uBorder")
+        uShadow = GLES20.glGetUniformLocation(program, "uShadow")
         for (spec in specs) {
             val s = Source(spec)
             val ids = IntArray(1)
@@ -221,56 +278,86 @@ class GlCompositor(private val output: Size) {
     }
 
     private fun render() {
-        val scene = scene
         if (recording && !paused && recordFrameDue()) {
             val ts = (sources[SourceType.MAIN]?.timestampNs ?: 0L) - bootToMonotonicNs
+            // The frame's capture time on the System.nanoTime clock (bootToMonotonicNs is set when recording starts).
+            val scene = sceneAt(ts)
             val w = output.width
             val h = output.height
             for (rs in recordSurfaces) {
                 makeCurrent(rs.egl)
                 val entries = if (rs.source == null) composite(scene, w, h)
-                else listOfNotNull(sources[rs.source]?.takeIf { it.hasFrame }?.let { it to Rect(0, 0, w, h) })
-                drawScene(w, h, entries)
+                else listOfNotNull(sources[rs.source]?.takeIf { it.hasFrame }?.let { Draw(it, Rect(0, 0, w, h)) })
+                drawScene(w, h, entries, scene.style.mirrorFront)
                 EGLExt.eglPresentationTimeANDROID(display, rs.egl, ts)
                 EGL14.eglSwapBuffers(display, rs.egl)
             }
         }
-        if (previewEgl != EGL14.EGL_NO_SURFACE) {
-            makeCurrent(previewEgl)
-            drawScene(previewW, previewH, composite(scene, previewW, previewH))
-            EGL14.eglSwapBuffers(display, previewEgl)
-        }
+        drawPreview()
     }
 
-    private fun composite(scene: Scene, w: Int, h: Int): List<Pair<Source, Rect>> {
+    private fun drawPreview() {
+        if (display == EGL14.EGL_NO_DISPLAY || previewEgl == EGL14.EGL_NO_SURFACE) return
+        makeCurrent(previewEgl)
+        val scene = scene
+        drawScene(previewW, previewH, composite(scene, previewW, previewH), scene.style.mirrorFront)
+        EGL14.eglSwapBuffers(display, previewEgl)
+    }
+
+    /** How one source is drawn: its content rectangle and, for the mini window, its outline (pixels of that canvas). */
+    private class Draw(val source: Source, val rect: Rect, val radius: Float = 0f, val border: Float = 0f, val shadow: Float = 0f)
+
+    private fun composite(scene: Scene, w: Int, h: Int): List<Draw> {
         if (!frontEnabled) {
             val main = sources[SourceType.MAIN]?.takeIf { it.hasFrame } ?: return emptyList()
-            return listOf(main to Rect(0, 0, w, h))
+            return listOf(Draw(main, Rect(0, 0, w, h)))
         }
         return compositeDual(scene, w, h)
     }
 
-    private fun compositeDual(scene: Scene, w: Int, h: Int): List<Pair<Source, Rect>> =
+    private fun compositeDual(scene: Scene, w: Int, h: Int): List<Draw> =
         SceneLayout.drawOrder(scene).mapNotNull { type ->
             val s = sources[type]?.takeIf { it.hasFrame } ?: return@mapNotNull null
-            s to SceneLayout.rectFor(scene.layoutOf(type), w, h, scene.miniX, scene.miniY)
+            val layout = scene.layoutOf(type)
+            val r = SceneLayout.rectFor(layout, w, h, scene.mini)
+            if (layout != LayoutType.MINI) return@mapNotNull Draw(s, r)
+            // Sizes scale with the canvas width, so the preview shows exactly what is recorded.
+            val style = scene.style
+            val radius = if (scene.mini.shape == PipShape.CIRCLE) minOf(r.width(), r.height()) / 2f else w * CORNER
+            Draw(
+                s, r, radius,
+                border = if (style.frame) maxOf(1.5f, w * BORDER) else 0f,
+                shadow = if (style.shadow) w * SHADOW else 0f,
+            )
         }
 
-    private fun drawScene(w: Int, h: Int, entries: List<Pair<Source, Rect>>) {
+    private fun drawScene(w: Int, h: Int, entries: List<Draw>, mirrorFront: Boolean) {
         GLES20.glViewport(0, 0, w, h)
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-        for ((s, r) in entries) drawSource(s, r, h)
+        // The shader outputs premultiplied colour: the mini window's rounded edge and shadow blend over the frame below.
+        GLES20.glEnable(GLES20.GL_BLEND)
+        GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        for (d in entries) drawSource(d, h, mirrorFront)
     }
 
-    private fun drawSource(s: Source, r: Rect, canvasH: Int) {
-        GLES20.glViewport(r.left, canvasH - r.bottom, r.width(), r.height())
-        computeTexMatrix(s, r.width().toFloat() / r.height())
+    private fun drawSource(d: Draw, canvasH: Int, mirrorFront: Boolean) {
+        val r = d.rect
+        val s = d.source
+        // The quad covers the rectangle plus room for the shadow; the shader cuts the outline.
+        val pad = if (d.shadow > 0f) kotlin.math.ceil(d.shadow * 1.3f).toInt() else 0
+        GLES20.glViewport(r.left - pad, canvasH - r.bottom - pad, r.width() + 2 * pad, r.height() + 2 * pad)
+        computeTexMatrix(s, r.width().toFloat() / r.height(), mirrorFront && s.spec.front)
         GLES20.glUseProgram(program)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, s.texId)
         GLES20.glUniform1i(uTexture, 0)
         GLES20.glUniformMatrix4fv(uTexMatrix, 1, false, texMatrix, 0)
+        GLES20.glUniform2f(uHalf, r.width() / 2f, r.height() / 2f)
+        GLES20.glUniform1f(uPad, pad.toFloat())
+        GLES20.glUniform1f(uRadius, d.radius)
+        GLES20.glUniform1f(uBorder, d.border)
+        GLES20.glUniform1f(uShadow, d.shadow)
         GLES20.glEnableVertexAttribArray(aPos)
         GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 0, quadPos)
         GLES20.glEnableVertexAttribArray(aTex)
@@ -286,7 +373,7 @@ class GlCompositor(private val output: Size) {
      * no extra rotation is needed), so the buffer is treated as upright and centre-cropped to fill
      * the destination rectangle.
      */
-    private fun computeTexMatrix(s: Source, destAspect: Float) {
+    private fun computeTexMatrix(s: Source, destAspect: Float, mirror: Boolean) {
         val buf = s.spec.bufferSize
         val rotated = abs(s.matrix[1]) > abs(s.matrix[0])
         val upW = if (rotated) buf.height else buf.width
@@ -295,7 +382,7 @@ class GlCompositor(private val output: Size) {
         var cx = 1f
         var cy = 1f
         if (destAspect > srcAspect) cy = srcAspect / destAspect else cx = destAspect / srcAspect
-        if (DualConfig.MIRROR_FRONT && s.spec.front) cx = -cx
+        if (mirror) cx = -cx
         System.arraycopy(s.matrix, 0, texMatrix, 0, 16)
         Matrix.translateM(texMatrix, 0, 0.5f, 0.5f, 0f)
         Matrix.scaleM(texMatrix, 0, cx, cy, 1f)
@@ -309,6 +396,9 @@ class GlCompositor(private val output: Size) {
         previewW = out[0]
         EGL14.eglQuerySurface(display, previewEgl, EGL14.EGL_HEIGHT, out, 0)
         previewH = out[0]
+        // Never block on the preview: extra redraws (see [setScene]) must not delay the GL thread.
+        makeCurrent(previewEgl)
+        EGL14.eglSwapInterval(display, 0)
     }
 
     private fun initEgl() {
@@ -403,25 +493,65 @@ class GlCompositor(private val output: Size) {
 
     companion object {
         private const val TAG = "GlCompositor"
+        /** How long scenes are kept for [sceneAt]: well over the camera-to-render latency. */
+        private const val HISTORY_NS = 500_000_000L
 
+        /** Mini window outline, as fractions of the canvas width. */
+        private const val CORNER = 0.03f
+        private const val BORDER = 0.005f
+        private const val SHADOW = 0.03f
+
+        /** vPx: position in pixels from the centre of the content rectangle (y up); the quad extends uPad past it. */
         private const val VERTEX = """
             attribute vec4 aPos;
             attribute vec2 aTex;
             uniform mat4 uTexMatrix;
+            uniform vec2 uHalf;
+            uniform float uPad;
             varying vec2 vTex;
+            varying vec2 vPx;
             void main() {
                 gl_Position = aPos;
-                vTex = (uTexMatrix * vec4(aTex, 0.0, 1.0)).xy;
+                vPx = aTex * (2.0 * (uHalf + uPad)) - uHalf - uPad;
+                vec2 uv = (vPx + uHalf) / (2.0 * uHalf);
+                vTex = (uTexMatrix * vec4(uv, 0.0, 1.0)).xy;
             }
         """
 
+        /**
+         * Rounded box by its signed distance d (negative inside), antialiased over one pixel. The
+         * frame is a white band uBorder wide inside the edge; the shadow a soft dark halo below it.
+         * Output is premultiplied. With uRadius, uBorder and uShadow at 0 it is a plain full rectangle.
+         */
         private const val FRAGMENT = """
             #extension GL_OES_EGL_image_external : require
+            #ifdef GL_FRAGMENT_PRECISION_HIGH
+            precision highp float;
+            #else
             precision mediump float;
+            #endif
             varying vec2 vTex;
+            varying vec2 vPx;
             uniform samplerExternalOES uTexture;
+            uniform vec2 uHalf;
+            uniform float uRadius;
+            uniform float uBorder;
+            uniform float uShadow;
+            float box(vec2 p, vec2 b, float r) {
+                vec2 q = abs(p) - b + r;
+                return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+            }
             void main() {
-                gl_FragColor = texture2D(uTexture, vTex);
+                float d = box(vPx, uHalf, uRadius);
+                float inside = clamp(0.5 - d, 0.0, 1.0);
+                vec3 c = texture2D(uTexture, vTex).rgb;
+                if (uBorder > 0.0) c = mix(c, vec3(1.0), clamp(d + uBorder + 0.5, 0.0, 1.0));
+                float sh = 0.0;
+                if (uShadow > 0.0) {
+                    float ds = box(vPx + vec2(0.0, uShadow * 0.25), uHalf, uRadius);
+                    sh = 0.45 * (1.0 - smoothstep(-uShadow * 0.3, uShadow, ds));
+                }
+                gl_FragColor = vec4(c * inside, inside + (1.0 - inside) * sh);
             }
         """
     }

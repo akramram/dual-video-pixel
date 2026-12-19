@@ -1,6 +1,7 @@
 package com.kurulabs.dualvideopixel
 
 import android.Manifest
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.ContentResolver
 import android.content.ContentUris
@@ -20,10 +21,14 @@ import android.util.Size
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.VelocityTracker
+import android.view.animation.DecelerateInterpolator
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.widget.FrameLayout
@@ -33,6 +38,7 @@ import android.widget.Toast
 import java.io.IOException
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.hypot
 
 /**
  * Camera-style screen: full-bleed 9:16 viewfinder, a bottom panel with the layout chips above a
@@ -70,6 +76,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var mainMax = 4f
     private var teleMin = 4f
     private var mainZoom = 1f
+    /** False until the mini window has been put in its first corner (after the controls are laid out). */
+    private var miniPlaced = false
     private var teleZoom = 4f
     private var teleLensId: String? = null
     private var activeId: String? = null
@@ -90,6 +98,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var settings = VideoSettings()
     private var activeSettings = VideoSettings()
     private var fpsOptions = listOf(30)
+    /** Stabilization mode the back camera reports; -1 until its first capture result. */
+    private var backStab = -1
+    private var frontStab = -1
 
     private val timer = object : Runnable {
         override fun run() {
@@ -107,6 +118,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         window.setDecorFitsSystemWindows(false)
         settings = loadSettings()
         activeSettings = settings
+        scene = loadPipStyle(scene)
         buildUi()
         window.insetsController?.setSystemBarsAppearance(
             0,
@@ -174,7 +186,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             setOnClickListener { showSettingsDialog() }
         }
         topBar = FrameLayout(this).apply {
-            addView(typeToggle, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL))
+            // Left, so it never runs into the quality chip on the right (which grows with "· EIS").
+            addView(typeToggle, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START or Gravity.CENTER_VERTICAL).apply { leftMargin = dpi(16f) })
             addView(timerPill, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dpi(44f), Gravity.CENTER_HORIZONTAL))
             addView(settingsChip, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dpi(48f), Gravity.END or Gravity.CENTER_VERTICAL).apply { rightMargin = dpi(16f) })
         }
@@ -225,7 +238,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         )
         chips = presets.map { (preset, glyph, label) ->
             GlyphChip(this, glyph, label).also { chip ->
-                chip.setOnClickListener { selectPreset(preset) }
+                chip.setOnClickListener { if (preset == ScenePreset.PIP && scene.preset == preset) showPipDialog() else selectPreset(preset) }
             }
         }
         val chipRow = LinearLayout(this).apply {
@@ -321,6 +334,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         teleChip = null
         teleStatus = null
         zoomSlider = null
+        // The first time, put the mini window in a corner clear of the controls (once they are laid out).
+        if (!miniPlaced) lensHolder.post {
+            if (!miniPlaced && scene.style.snap) setMini(snappedClear(scene.mini))
+            miniPlaced = true
+        }
         if (lenses.size < 2) return
         val hasTele = lenses.size >= 3
         val tele = lenses.last()
@@ -371,7 +389,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     /** Two-lens devices: keeps the back stream bound to the ultra-wide below 1x and the main lens from 1x (see [DualCamera.setLens]). */
     private fun rebindLens(lenses: List<Lens>, cam: DualCamera) {
         if (lensSwitching) return
-        val want = (if (mainZoom < 1f) lenses.first() else lenses.last()).physicalId
+        val want = cam.bindingFor(mainZoom)
         if (want == cam.boundLens) return
         lensSwitching = true
         cam.setLens(want, mainZoom) {
@@ -500,8 +518,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         cameraReady = false
         shutter.isEnabled = false
         showMessage(getString(R.string.opening_camera))
-        val gl = GlCompositor(settings.resolution.output).also { it.scene = scene }
+        val gl = GlCompositor(settings.resolution.output).also { it.setScene(scene) }
         val cam = DualCamera(this)
+        backStab = -1
+        frontStab = -1
+        cam.onStabilization = { front, mode ->
+            ui.post {
+                if (camera === cam) {
+                    if (front) frontStab = mode else backStab = mode
+                    refreshSettingsChip()
+                }
+            }
+        }
         compositor = gl
         camera = cam
         recorders = null
@@ -523,7 +551,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 gl.sourceFps = plan.cameraFps(fps)
                 val sources = gl.start(surface, plan.specs())
                 cam.open(
-                    plan, sources, plan.cameraFps(fps),
+                    plan, sources, plan.cameraFps(fps), settings.stabilize,
                     onReady = { ui.post { cameraReady = true; shutter.isEnabled = !busy; hideMessage() } },
                     onError = { msg -> fail(msg) },
                 )
@@ -574,9 +602,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     // ---- controls ---------------------------------------------------------------------------------------
 
-    private fun updateScene(s: Scene) {
+    /** The single way to change the scene; [atNs] is when it holds (System.nanoTime clock), see [GlCompositor.setScene]. */
+    private fun updateScene(s: Scene, atNs: Long = System.nanoTime()) {
         scene = s
-        compositor?.scene = s
+        compositor?.setScene(s, atNs)
     }
 
     private fun selectPreset(preset: ScenePreset) {
@@ -679,12 +708,38 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun loadSettings(): VideoSettings {
         val p = getSharedPreferences("video", MODE_PRIVATE)
         val res = Resolution.entries.firstOrNull { it.name == p.getString("resolution", null) } ?: Resolution.FHD
-        return VideoSettings(res, p.getInt("fps", 30))
+        return VideoSettings(res, p.getInt("fps", 30), p.getBoolean("stabilize", true))
+    }
+
+    /** PiP look from the preferences; the mini window starts in the top-right corner. */
+    private fun loadPipStyle(s: Scene): Scene {
+        val p = getSharedPreferences("video", MODE_PRIVATE)
+        val style = PipStyle(
+            frame = p.getBoolean("pip_frame", true),
+            shadow = p.getBoolean("pip_shadow", true),
+            snap = p.getBoolean("pip_snap", true),
+            mirrorFront = p.getBoolean("pip_mirror", false),
+        )
+        val shape = PipShape.entries.firstOrNull { it.name == p.getString("pip_shape", null) } ?: PipShape.RECT
+        val mini = s.mini.copy(shape = shape)
+        return s.copy(style = style, mini = mini.clamped(VIEWFINDER_ASPECT))
+    }
+
+    /** Applies a PiP look at once (no camera restart) and saves it. */
+    private fun setPipStyle(style: PipStyle, shape: PipShape) {
+        val mini = scene.mini.copy(shape = shape)
+        val placed = if (style.snap && (shape != scene.mini.shape || !scene.style.snap)) snappedClear(mini) else mini.clamped(aspect)
+        updateScene(scene.copy(style = style, mini = placed))
+        getSharedPreferences("video", MODE_PRIVATE).edit()
+            .putBoolean("pip_frame", style.frame).putBoolean("pip_shadow", style.shadow)
+            .putBoolean("pip_snap", style.snap).putBoolean("pip_mirror", style.mirrorFront)
+            .putString("pip_shape", shape.name).apply()
     }
 
     private fun refreshSettingsChip() {
         val s = activeSettings
-        settingsChip.text = "${s.resolution.label} · ${s.fps}"
+        val eis = if (!s.stabilize) "" else if (backStab == 0) " · EIS ✕" else " · EIS"
+        settingsChip.text = "${s.resolution.label} · ${s.fps}$eis"
         settingsChip.contentDescription = getString(R.string.video_quality_desc, s.resolution.label, s.fps)
     }
 
@@ -693,6 +748,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (recorders?.isRecording == true || busy) return
         var res = activeSettings.resolution
         var fps = activeSettings.fps
+        var stab = activeSettings.stabilize
         fun label(text: String) = TextView(this).apply { setTextColor(Color.WHITE); textSize = 14f; text.also { this.text = it } }
         val resToggle = SegmentedToggle(
             this, Resolution.entries.map { it.label },
@@ -704,6 +760,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             fpsOptions.map { getString(R.string.fps_option_desc, it) },
         ) { fps = fpsOptions[it] }
         fpsToggle.select(fpsOptions.indexOf(fps).coerceAtLeast(0), false)
+        val stabLabels = listOf(getString(R.string.off), getString(R.string.on))
+        val stabToggle = SegmentedToggle(
+            this, stabLabels, stabLabels.map { getString(R.string.stabilization) + ": " + it },
+        ) { stab = it == 1 }
+        stabToggle.select(if (stab) 1 else 0, false)
+        fun modeName(m: Int) = if (m < 0) "–" else getString(when (m) { 0 -> R.string.off; DualCamera.STAB_PREVIEW -> R.string.stab_preview; else -> R.string.stab_video })
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = pill(0xFF1E1E1E.toInt(), 20f, this@MainActivity)
@@ -712,15 +774,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             addView(resToggle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dpi(8f) })
             addView(label(getString(R.string.frame_rate)), LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dpi(20f) })
             addView(fpsToggle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dpi(8f) })
+            addView(label(getString(R.string.stabilization)), LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dpi(20f) })
+            addView(stabToggle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dpi(8f) })
+            addView(label(getString(R.string.stab_status, modeName(backStab), modeName(frontStab))), LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dpi(8f) })
         }
         val dialog = android.app.Dialog(this)
         dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
         dialog.setContentView(box)
         dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
         dialog.setOnDismissListener {
-            if (res != activeSettings.resolution || fps != activeSettings.fps) {
-                settings = VideoSettings(res, fps)
-                getSharedPreferences("video", MODE_PRIVATE).edit().putString("resolution", res.name).putInt("fps", fps).apply()
+            if (res != activeSettings.resolution || fps != activeSettings.fps || stab != activeSettings.stabilize) {
+                settings = VideoSettings(res, fps, stab)
+                getSharedPreferences("video", MODE_PRIVATE).edit().putString("resolution", res.name).putInt("fps", fps).putBoolean("stabilize", stab).apply()
                 val h = surfaceHolder
                 if (h != null) {
                     stopPipeline()
@@ -728,6 +793,43 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 }
             }
         }
+        dialog.show()
+    }
+
+    /** PiP look (frame, shadow, snap, mirror, shape): applied at once and saved. Opened by tapping the selected PiP chip. */
+    private fun showPipDialog() {
+        if (recorders?.isRecording == true) return
+        fun label(text: String) = TextView(this).apply { setTextColor(Color.WHITE); textSize = 14f; this.text = text }
+        fun onOff(name: String, on: Boolean, set: (Boolean) -> Unit): SegmentedToggle {
+            val labels = listOf(getString(R.string.off), getString(R.string.on))
+            return SegmentedToggle(this, labels, labels.map { "$name: $it" }) { set(it == 1) }.apply { select(if (on) 1 else 0, false) }
+        }
+        val pipRows = listOf(
+            getString(R.string.pip_frame) to onOff(getString(R.string.pip_frame), scene.style.frame) { setPipStyle(scene.style.copy(frame = it), scene.mini.shape) },
+            getString(R.string.pip_shadow) to onOff(getString(R.string.pip_shadow), scene.style.shadow) { setPipStyle(scene.style.copy(shadow = it), scene.mini.shape) },
+            getString(R.string.pip_snap) to onOff(getString(R.string.pip_snap), scene.style.snap) { setPipStyle(scene.style.copy(snap = it), scene.mini.shape) },
+            getString(R.string.pip_mirror) to onOff(getString(R.string.pip_mirror), scene.style.mirrorFront) { setPipStyle(scene.style.copy(mirrorFront = it), scene.mini.shape) },
+            getString(R.string.pip_shape) to run {
+                val labels = listOf(getString(R.string.shape_rect), getString(R.string.shape_square), getString(R.string.shape_circle))
+                SegmentedToggle(this, labels, labels.map { getString(R.string.pip_shape) + ": " + it }) {
+                    setPipStyle(scene.style, PipShape.entries[it])
+                }.apply { select(scene.mini.shape.ordinal, false) }
+            },
+        )
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = pill(0xFF1E1E1E.toInt(), 20f, this@MainActivity)
+            setPadding(dpi(24f), dpi(20f), dpi(24f), dpi(24f))
+            addView(label(getString(R.string.pip_section)).apply { textSize = 16f; typeface = android.graphics.Typeface.DEFAULT_BOLD })
+            for ((name, toggle) in pipRows) {
+                addView(label(name), LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dpi(16f) })
+                addView(toggle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dpi(6f) })
+            }
+        }
+        val dialog = android.app.Dialog(this)
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        dialog.setContentView(android.widget.ScrollView(this).apply { addView(box) })
+        dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
         dialog.show()
     }
 
@@ -761,44 +863,195 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    // ---- mini window drag (RegionHelper / PosData.updateMiniPos) ----------------------------------
+    // ---- mini window gestures: drag with momentum, pinch to resize, tap to swap, double tap to reset ---
 
-    private var dragging = false
+    /** True while the current touch started on (or near) the mini window. */
+    private var onMini = false
+    private var moved = false
+    private var pinched = false
     private var downX = 0f
     private var downY = 0f
-    private var moved = false
+    private var lastFx = 0f
+    private var lastFy = 0f
+    private var velocity: VelocityTracker? = null
+    private var miniAnim: ValueAnimator? = null
+
+    /** Canvas width / height; the viewfinder has the recording aspect. */
+    private val aspect get() = surfaceView.width.toFloat() / surfaceView.height.coerceAtLeast(1)
+
+    private fun setMini(m: MiniWindow, atNs: Long = System.nanoTime()) = updateScene(scene.copy(mini = m.clamped(aspect)), atNs)
+
+    /** When a touch happened, on the System.nanoTime clock (MotionEvent times are CLOCK_MONOTONIC too). */
+    private fun eventNs(e: MotionEvent): Long =
+        if (android.os.Build.VERSION.SDK_INT >= 34) e.eventTimeNanos else e.eventTime * 1_000_000L
+
+    /** Resizes the mini window about the fingers' focus, so the part under the fingers stays put. */
+    private val pinch by lazy {
+        ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(d: ScaleGestureDetector): Boolean {
+                val m = scene.mini
+                val size = (m.size * d.scaleFactor).coerceIn(MiniWindow.MIN_SIZE, MiniWindow.MAX_SIZE)
+                val k = size / m.size
+                val fx = d.focusX / surfaceView.width
+                val fy = d.focusY / surfaceView.height
+                setMini(m.copy(cx = fx + (m.cx - fx) * k, cy = fy + (m.cy - fy) * k, size = size), d.eventTime * 1_000_000L)
+                return true
+            }
+        }).apply { isQuickScaleEnabled = false }
+    }
+
+    /** Single tap (confirmed, so it is not half of a double tap) swaps the cameras; double tap restores the default size. Fed before [moved] is updated for a MOVE, so on UP it is final. */
+    private val taps by lazy {
+        android.view.GestureDetector(this, object : android.view.GestureDetector.SimpleOnGestureListener() {
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                updateScene(scene.copy(swapped = !scene.swapped))
+                return true
+            }
+
+            // On the second tap's release, and only if it did not turn into a drag (which would fight the animation).
+            override fun onDoubleTapEvent(e: MotionEvent): Boolean {
+                if (e.actionMasked != MotionEvent.ACTION_UP || moved) return true
+                val m = scene.mini.copy(size = DualConfig.MINI_SCALE).clamped(aspect)
+                animateMini(if (scene.style.snap) snappedClear(m) else m, 220)
+                surfaceView.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                return true
+            }
+        })
+    }
 
     private fun onPreviewTouch(v: View, e: MotionEvent): Boolean {
-        if (scene.preset != ScenePreset.PIP) return false
-        val w = v.width
-        val h = v.height
-        val mw = (w * DualConfig.MINI_SCALE).toInt()
-        val mh = (h * DualConfig.MINI_SCALE).toInt()
-        when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                val r = SceneLayout.rectFor(LayoutType.MINI, w, h, scene.miniX, scene.miniY)
-                dragging = r.contains(e.x.toInt(), e.y.toInt())
-                downX = e.x
-                downY = e.y
-                moved = false
-                return dragging
-            }
-            MotionEvent.ACTION_MOVE -> if (dragging) {
-                if (abs(e.x - downX) > 12 || abs(e.y - downY) > 12) moved = true
-                if (moved) {
-                    val nx = ((e.x - mw / 2f) / (w - mw)).coerceIn(0f, 1f)
-                    val ny = ((e.y - mh / 2f) / (h - mh)).coerceIn(0f, 1f)
-                    updateScene(scene.copy(miniX = nx, miniY = ny))
-                }
-                return true
-            }
-            MotionEvent.ACTION_UP -> if (dragging) {
-                dragging = false
-                if (!moved) updateScene(scene.copy(swapped = !scene.swapped))
-                return true
-            }
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+            val r = scene.mini.rect(v.width, v.height)
+            val slop = dp(16f)
+            onMini = scene.preset == ScenePreset.PIP && frontOn() &&
+                e.x in r.left - slop..r.right + slop && e.y in r.top - slop..r.bottom + slop
+            if (!onMini) return false
+            miniAnim?.cancel()
+            moved = false
+            pinched = false
+            downX = e.x
+            downY = e.y
+            lastFx = e.x
+            lastFy = e.y
+            velocity?.recycle()
+            velocity = VelocityTracker.obtain()
         }
-        return dragging
+        if (!onMini) return false
+        velocity?.addMovement(e)
+        pinch.onTouchEvent(e)
+        taps.onTouchEvent(e)
+        val w = v.width.toFloat()
+        val h = v.height.toFloat()
+        when (e.actionMasked) {
+            MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> {
+                // The focus jumps when a finger lands or lifts: restart the pan from the new focus.
+                moved = true
+                pinched = true
+                focus(e).let { (fx, fy) -> lastFx = fx; lastFy = fy }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!moved && hypot(e.x - downX, e.y - downY) > ViewConfiguration.get(this).scaledTouchSlop) moved = true
+                val (fx, fy) = focus(e)
+                if (moved) {
+                    val m = scene.mini
+                    setMini(m.copy(cx = m.cx + (fx - lastFx) / w, cy = m.cy + (fy - lastFy) / h), eventNs(e))
+                    lastFx = fx
+                    lastFy = fy
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                if (moved) {
+                    val vt = velocity!!
+                    vt.computeCurrentVelocity(1000)
+                    val id = e.getPointerId(0)
+                    // After a pinch the release speed is meaningless: no throw, just settle.
+                    val vx = if (pinched) 0f else vt.getXVelocity(id)
+                    val vy = if (pinched) 0f else vt.getYVelocity(id)
+                    release(vx, vy, w, h)
+                }
+                endTouch()
+            }
+            MotionEvent.ACTION_CANCEL -> endTouch()
+        }
+        return true
+    }
+
+    /**
+     * [MiniWindow.snapped] inside the band of the viewfinder not covered by the controls: below the
+     * top bar and above the zoom sliders. Only the snap avoids them; a window put by hand goes anywhere.
+     */
+    private fun snappedClear(m: MiniWindow): MiniWindow {
+        val h = surfaceView.height.takeIf { it > 0 } ?: return m.snapped(aspect)
+        val top = (topBar.bottom.toFloat() / h).coerceIn(0f, 0.4f)
+        // The zoom slider row sits at the bottom of lensHolder.
+        val bottom = if (zoomSlider != null && lensHolder.height > 0) ((lensHolder.bottom - dpi(56f)).toFloat() / h).coerceIn(0.6f, 1f) else 1f
+        return m.snapped(aspect, top, bottom)
+    }
+
+    private fun frontOn() = compositor?.frontEnabled != false
+
+    private fun endTouch() {
+        onMini = false
+        velocity?.recycle()
+        velocity = null
+    }
+
+    /** Mean position of the fingers still down (a lifting finger no longer counts). */
+    private fun focus(e: MotionEvent): Pair<Float, Float> {
+        val lifting = if (e.actionMasked == MotionEvent.ACTION_POINTER_UP) e.actionIndex else -1
+        var sx = 0f
+        var sy = 0f
+        var n = 0
+        for (i in 0 until e.pointerCount) if (i != lifting) {
+            sx += e.getX(i)
+            sy += e.getY(i)
+            n++
+        }
+        return sx / n to sy / n
+    }
+
+    /**
+     * After a drag, with release velocity ([vx], [vy]) in pixels per second on a [w] x [h] canvas.
+     * Released still: it stays where it was put. Moving: it glides on and stops at the edges (a
+     * quadratic ease-out over 2 x [FLING_S] starts at exactly the release velocity). Thrown hard
+     * with snap on: it goes to the corner nearest to where the throw would carry it.
+     */
+    private fun release(vx: Float, vy: Float, w: Float, h: Float) {
+        val from = scene.mini
+        val speed = hypot(vx, vy)
+        if (scene.style.snap && speed > dp(SNAP_SPEED_DP)) {
+            val aim = from.copy(cx = from.cx + vx / w * SNAP_AIM_S, cy = from.cy + vy / h * SNAP_AIM_S)
+            animateMini(snappedClear(aim), 320, android.view.animation.OvershootInterpolator(0.8f))
+        } else if (speed > ViewConfiguration.get(this).scaledMinimumFlingVelocity) {
+            animateMini(from.copy(cx = from.cx + vx / w * FLING_S, cy = from.cy + vy / h * FLING_S).clamped(aspect), (2000 * FLING_S).toLong())
+        }
+    }
+
+    /** Moves (and resizes) the mini window to [to]; any touch on it stops the animation. */
+    private fun animateMini(to: MiniWindow, ms: Long, curve: android.animation.TimeInterpolator = DecelerateInterpolator()) {
+        miniAnim?.cancel()
+        val from = scene.mini
+        if (abs(to.cx - from.cx) < 0.001f && abs(to.cy - from.cy) < 0.001f && abs(to.size - from.size) < 0.001f) return
+        miniAnim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = ms
+            interpolator = curve
+            addUpdateListener {
+                val t = it.animatedValue as Float
+                // Shape and anything else come from the current scene; only position and size are animated.
+                // Timed at the animation frame (same clock as System.nanoTime), so the steps are even.
+                updateScene(
+                    scene.copy(
+                        mini = scene.mini.copy(
+                            cx = from.cx + (to.cx - from.cx) * t,
+                            cy = from.cy + (to.cy - from.cy) * t,
+                            size = from.size + (to.size - from.size) * t,
+                        ),
+                    ),
+                    android.view.animation.AnimationUtils.currentAnimationTimeMillis() * 1_000_000L,
+                )
+            }
+            start()
+        }
     }
 
     override fun onDestroy() {
@@ -811,5 +1064,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val REQ_PERMS = 1
         /** Upper end of the telephoto slider (the logical camera allows up to 20x; beyond this the image is mostly digital). */
         private const val TELE_MAX = 10f
+        /** Seconds of momentum after throwing the mini window. */
+        private const val FLING_S = 0.15f
+        /** With snap: how far ahead (seconds of the release velocity) the throw aims when picking a corner. */
+        private const val SNAP_AIM_S = 0.25f
+        /** Release speed (dp per second) above which a drag counts as a throw and snaps to a corner. */
+        private const val SNAP_SPEED_DP = 1000f
+        /** Width / height of the viewfinder and of every recording (9:16). */
+        private const val VIEWFINDER_ASPECT = 9f / 16f
     }
 }
