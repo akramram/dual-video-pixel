@@ -324,7 +324,7 @@ class GlCompositor(
 
     /** The source of the scene's cutout mini window, or null when there is none. */
     private fun cutoutOf(scene: Scene): SourceType? =
-        if (frontEnabled && scene.mini.shape == PipShape.CUTOUT)
+        if (frontEnabled && scene.style.cutout)
             SourceType.entries.firstOrNull { scene.layoutOf(it) == LayoutType.MINI }
         else null
 
@@ -347,11 +347,11 @@ class GlCompositor(
             return
         }
         uploadMask()
-        // The window's aspect (RECT-like), so the mask maps straight onto it.
-        val aspect = output.width.toFloat() / output.height
+        // The window's aspect (from its shape, not its rounded pixel size), so the mask maps straight onto it.
+        val aspect = if (scene.mini.shape == PipShape.RECT) output.width.toFloat() / output.height else 1f
         val w = MASK_W
         val h = (MASK_W / aspect).toInt()
-        if (w != segW || h != segH) allocSegTarget(w, h)
+        if (w != segW || h != segH) allocSegTarget(w, h, aspect)
         val mirror = scene.style.mirrorFront && s.spec.front
         val slot = (newestFrame + 1) % RING
         GLES20.glDisable(GLES20.GL_BLEND)
@@ -382,7 +382,8 @@ class GlCompositor(
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
     }
 
-    private fun allocSegTarget(w: Int, h: Int) {
+    /** (Re)allocates the readback target ([w] x [h]) and the frame copies for a window of [aspect]; old frames and masks are dropped. */
+    private fun allocSegTarget(w: Int, h: Int, aspect: Float) {
         if (segFbo == 0) {
             val ids = IntArray(1 + 2 * RING)
             GLES20.glGenTextures(ids.size, ids, 0)
@@ -390,9 +391,6 @@ class GlCompositor(
             segTex = ids[0]
             ids.copyInto(frameTex, 0, 1, 1 + RING)
             ids.copyInto(maskTex, 0, 1 + RING, 1 + 2 * RING)
-            // The largest the mini window gets on the recording.
-            copyW = (output.width * MiniWindow.MAX_SIZE).toInt()
-            copyH = (copyW * output.height.toFloat() / output.width).toInt()
             for (t in ids) {
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, t)
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
@@ -400,11 +398,17 @@ class GlCompositor(
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
             }
-            for (t in frameTex) {
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, t)
-                GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, copyW, copyH, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
-            }
         }
+        // The largest the mini window gets on the recording.
+        copyW = (output.width * MiniWindow.MAX_SIZE).toInt()
+        copyH = (copyW / aspect).toInt()
+        for (t in frameTex) {
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, t)
+            GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, copyW, copyH, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+        }
+        newestFrame = -1
+        frameTs.fill(0L)
+        maskTs.fill(0L)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, segTex)
         GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
         segW = w
@@ -498,7 +502,7 @@ class GlCompositor(
             val style = scene.style
             val radius = if (scene.mini.shape == PipShape.CIRCLE) minOf(r.width(), r.height()) / 2f else w * CORNER
             // Until its first mask arrives, a cutout window shows as a plain rounded rectangle.
-            val cut = if (scene.mini.shape == PipShape.CUTOUT) cutoutTextures(type) else null
+            val cut = if (scene.style.cutout) cutoutTextures(type) else null
             Draw(
                 s, r, radius,
                 border = if (style.frame) maxOf(1.5f, w * BORDER) else 0f,
@@ -524,7 +528,7 @@ class GlCompositor(
         val r = d.rect
         val s = d.source
         // The quad covers the rectangle plus room for the shadow; the shader cuts the outline.
-        val pad = if (d.shadow > 0f) kotlin.math.ceil(d.shadow * 1.3f).toInt() else 0
+        val pad = kotlin.math.ceil(maxOf(d.shadow * 1.3f, d.guide * 3f)).toInt()
         GLES20.glViewport(r.left - pad, canvasH - r.bottom - pad, r.width() + 2 * pad, r.height() + 2 * pad)
         computeTexMatrix(s, r.width().toFloat() / r.height(), mirrorFront && s.spec.front)
         drawQuad(s, r.width() / 2f, r.height() / 2f, pad.toFloat(), d.radius, d.border, d.shadow, d.cut, d.guide)
@@ -744,12 +748,15 @@ class GlCompositor(
                 vec2 q = abs(p) - b + r;
                 return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
             }
+            // Bottom fraction of the window over which a cut-off body fades out; the visible body
+            // (confidence over one half) then ends at half of it.
+            const float FADE = 0.12;
             // Person confidence at p (pixels from the centre), 0 outside the window; it fades out
             // over the bottom of the window so a cut-off body ends softly.
             float person(vec2 p) {
                 vec2 uv = (p + uHalf) / (2.0 * uHalf);
                 if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return 0.0;
-                return texture2D(uMask, vec2(uv.x, 1.0 - uv.y)).r * smoothstep(0.0, 0.12, uv.y);
+                return texture2D(uMask, vec2(uv.x, 1.0 - uv.y)).r * smoothstep(0.0, FADE, uv.y);
             }
             // The highest (dilate) and the mean (blur) of the mask on a ring of radius r around p.
             vec2 ring(vec2 p, float r) {
@@ -767,17 +774,26 @@ class GlCompositor(
                 if (uCutout > 0.5) {
                     // Sticker: the person only, with the frame as an outline and the shadow as a halo.
                     vec3 c = texture2D(uFrame, clamp((vPx + uHalf) / (2.0 * uHalf), 0.0, 1.0)).rgb;
-                    float a = smoothstep(0.35, 0.65, person(vPx));
+                    // Clipped to the window's shape (rounded corners, circle).
+                    float inWin = clamp(0.5 - box(vPx, uHalf, uRadius), 0.0, 1.0);
+                    float a = smoothstep(0.35, 0.65, person(vPx)) * inWin;
                     float o = a;
-                    if (uBorder > 0.0) o = max(a, smoothstep(0.35, 0.65, ring(vPx, uBorder * 1.5).x));
+                    if (uBorder > 0.0) o = max(a, smoothstep(0.35, 0.65, ring(vPx, uBorder * 1.5).x) * inWin);
                     vec3 col = c * a + vec3(1.0) * (o - a);
+                    // The area the person can show in: the window, minus the bottom strip where the body
+                    // has faded out. The halo stays inside it: where the body is cut by the window's
+                    // edge, a halo outside would only trace the edge.
+                    // (The window's shape intersected with the half-plane above the fade's cut-off line.)
+                    float dEdge = max(box(vPx, uHalf, uRadius), -(vPx.y + uHalf.y - 2.0 * uHalf.y * FADE * 0.5));
                     float sh = 0.0;
-                    if (uShadow > 0.0) sh = 0.45 * smoothstep(0.05, 0.6, ring(vPx + vec2(0.0, uShadow * 0.25), uShadow * 0.6).y);
+                    if (uShadow > 0.0) {
+                        sh = 0.45 * smoothstep(0.05, 0.6, ring(vPx + vec2(0.0, uShadow * 0.25), uShadow * 0.6).y);
+                        sh *= clamp(0.5 - dEdge, 0.0, 1.0);
+                    }
                     float alpha = o + (1.0 - o) * sh;
                     if (uGuide > 0.0) {
-                        // Dashed line just inside the window's edge, drawn over the sticker.
-                        float dEdge = box(vPx, uHalf, uRadius);
-                        float line = 1.0 - smoothstep(uGuide * 0.5, uGuide * 0.5 + 1.0, abs(dEdge + uGuide));
+                        // Dashed line just outside that area.
+                        float line = 1.0 - smoothstep(uGuide * 0.5, uGuide * 0.5 + 1.0, abs(dEdge - uGuide));
                         float dash = step(0.5, fract((vPx.x + vPx.y) / (uGuide * 8.0)));
                         float g = 0.55 * line * dash;
                         col = vec3(g) + col * (1.0 - g);

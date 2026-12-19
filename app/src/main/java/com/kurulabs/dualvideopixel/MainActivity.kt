@@ -753,6 +753,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             shadow = p.getBoolean("pip_shadow", true),
             snap = p.getBoolean("pip_snap", true),
             mirrorFront = p.getBoolean("pip_mirror", false),
+            // "CUTOUT" was a shape in test builds; it is the rectangle with the cutout on.
+            cutout = p.getBoolean("pip_cutout", p.getString("pip_shape", null) == "CUTOUT"),
         )
         val shape = PipShape.entries.firstOrNull { it.name == p.getString("pip_shape", null) } ?: PipShape.RECT
         val mini = s.mini.copy(shape = shape)
@@ -766,7 +768,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         updateScene(scene.copy(style = style, mini = placed))
         getSharedPreferences("video", MODE_PRIVATE).edit()
             .putBoolean("pip_frame", style.frame).putBoolean("pip_shadow", style.shadow)
-            .putBoolean("pip_snap", style.snap).putBoolean("pip_mirror", style.mirrorFront)
+            .putBoolean("pip_snap", style.snap).putBoolean("pip_mirror", style.mirrorFront).putBoolean("pip_cutout", style.cutout)
             .putString("pip_shape", shape.name).apply()
     }
 
@@ -843,10 +845,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             getString(R.string.pip_shadow) to onOff(getString(R.string.pip_shadow), scene.style.shadow) { setPipStyle(scene.style.copy(shadow = it), scene.mini.shape) },
             getString(R.string.pip_snap) to onOff(getString(R.string.pip_snap), scene.style.snap) { setPipStyle(scene.style.copy(snap = it), scene.mini.shape) },
             getString(R.string.pip_mirror) to onOff(getString(R.string.pip_mirror), scene.style.mirrorFront) { setPipStyle(scene.style.copy(mirrorFront = it), scene.mini.shape) },
+            getString(R.string.pip_cutout) to onOff(getString(R.string.pip_cutout), scene.style.cutout) { setPipStyle(scene.style.copy(cutout = it), scene.mini.shape) },
             getString(R.string.pip_shape) to run {
-                val labels = listOf(
-                    getString(R.string.shape_rect), getString(R.string.shape_square), getString(R.string.shape_circle), getString(R.string.shape_cutout),
-                )
+                val labels = listOf(getString(R.string.shape_rect), getString(R.string.shape_square), getString(R.string.shape_circle))
                 SegmentedToggle(this, labels, labels.map { getString(R.string.pip_shape) + ": " + it }) {
                     setPipStyle(scene.style, PipShape.entries[it])
                 }.apply { select(scene.mini.shape.ordinal, false) }

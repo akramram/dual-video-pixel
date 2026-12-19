@@ -70,11 +70,8 @@ data class Scene(
     }
 }
 
-/**
- * Outline of the mini window. RECT keeps the canvas aspect; SQUARE and CIRCLE are 1:1. CUTOUT is
- * the RECT window with the background removed around the person (see [PersonSegmenter]).
- */
-enum class PipShape { RECT, SQUARE, CIRCLE, CUTOUT }
+/** Outline of the mini window. RECT keeps the canvas aspect; SQUARE and CIRCLE are 1:1. */
+enum class PipShape { RECT, SQUARE, CIRCLE }
 
 /**
  * Look and feel of the mini window, saved in the preferences. Drawn into the recording too.
@@ -85,6 +82,8 @@ data class PipStyle(
     val shadow: Boolean = true,
     val snap: Boolean = true,
     val mirrorFront: Boolean = false,
+    /** Floating head: the background around the person is removed inside the window (see [PersonSegmenter]). */
+    val cutout: Boolean = false,
 )
 
 /**
@@ -99,7 +98,7 @@ data class MiniWindow(
     val shape: PipShape = PipShape.RECT,
 ) {
     /** Height as a fraction of the canvas height. */
-    fun heightFraction(aspect: Float) = if (shape == PipShape.RECT || shape == PipShape.CUTOUT) size else size * aspect
+    fun heightFraction(aspect: Float) = if (shape == PipShape.RECT) size else size * aspect
 
     /** Same window with the size limited to [MIN_SIZE]..[MAX_SIZE] and the whole window kept on the canvas. */
     fun clamped(aspect: Float): MiniWindow {
