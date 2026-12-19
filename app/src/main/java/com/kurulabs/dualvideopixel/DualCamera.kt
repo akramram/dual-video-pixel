@@ -27,7 +27,11 @@ import kotlin.math.abs
  * [physicalId] is the physical camera the HAL reports in LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID
  * when that lens is in use.
  */
-data class Lens(val ratio: Float, val label: String, val physicalId: String)
+/**
+ * A rear physical camera. [optical] is false for a crop mode of another lens (same focal length,
+ * smaller sensor area: the Pixel 8 lists its main sensor's 2x crop as camera 4), which is no extra lens.
+ */
+data class Lens(val ratio: Float, val label: String, val physicalId: String, val optical: Boolean = true)
 
 /** A concurrently openable back/front pair and the stream sizes chosen for each. */
 data class CameraPlan(
@@ -39,6 +43,9 @@ data class CameraPlan(
     val lenses: List<Lens>,
     /** Fixed back-camera rates (30, 60) as exact AE ranges, ascending; empty unless the front also offers 30. The front streams at most 30. */
     val nativeFps: List<Int>,
+    /** CONTROL_ZOOM_RATIO_RANGE of the back (logical) and front cameras. */
+    val backZoom: Range<Float>,
+    val frontZoom: Range<Float>,
 ) {
     /** Recording rates offered: every choice some native rate can serve (24 is a 30 fps stream with dropped frames). */
     val fpsOptions: List<Int> = DualConfig.FPS_CHOICES.filter { f -> nativeFps.any { it >= f } }
@@ -79,16 +86,37 @@ class DualCamera(context: Context) {
     private var onError: (String) -> Unit = {}
     @Volatile private var fps = 30
 
+    /** Stabilization currently requested; cleared if the HAL refuses to start with it. */
+    @Volatile private var stabilize = false
+
+    /** Bumped on every (re)open so late callbacks of closed devices are ignored. */
+    @Volatile private var generation = 0
+    private val reported = java.util.concurrent.ConcurrentHashMap<Boolean, Int>()
+
+    /** Called (camera thread) with (front, mode) when the stabilization mode in the capture results changes. */
+    @Volatile var onStabilization: ((Boolean, Int) -> Unit)? = null
+
     private var back: CameraDevice? = null
     private var front: CameraDevice? = null
     private var backSession: CameraCaptureSession? = null
     private var frontSession: CameraCaptureSession? = null
     private var backBuilder: CaptureRequest.Builder? = null
-    @Volatile private var backZoom = 1f
+    /** The zoom each slider asks for; the cameras follow it smoothly (see [Easer]). */
+    private val backEase = Easer { repeat(backBuilder, backSession, backCallback, ::applyZoom) }
+    private val frontEase = Easer { repeat(frontBuilder, frontSession, frontCallback, ::applyFrontZoom) }
+
+    /**
+     * True when the ultra-wide is reached by binding the stream to it (a session restart, see
+     * [setLens]) instead of a logical zoom below 1x. Starts true on two-lens phones (Pixel 5 class,
+     * see [lensBinding]); set at run time if a logical camera fails while zoomed below 1x, so a phone
+     * whose HAL cannot do that keeps working the slow way. The UI reads it before each rebind.
+     */
+    @Volatile var rebindWide = false
+        private set
+    private var frontBuilder: CaptureRequest.Builder? = null
 
     /** Physical camera the back stream is bound to in telephoto mode; null = logical camera (HAL picks the lens). */
     @Volatile private var teleId: String? = null
-    private val zoomPosted = AtomicBoolean(false)
     private var lastPhysicalId: String? = null
 
     /** Called (on the camera thread) when the rear camera's active physical lens changes. */
@@ -96,12 +124,26 @@ class DualCamera(context: Context) {
 
     private val backCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+            reportStabilization(false, result)
             val id = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
             if (id != lastPhysicalId) {
                 lastPhysicalId = id
                 Log.d(TAG, "active rear physical camera: $id")
                 onActivePhysical?.invoke(id)
             }
+        }
+    }
+
+    private val frontCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) =
+            reportStabilization(true, result)
+    }
+
+    private fun reportStabilization(front: Boolean, result: CaptureResult) {
+        val mode = result.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE) ?: CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+        if (reported.put(front, mode) != mode) {
+            Log.i(TAG, "stabilization front=$front mode=$mode ois=${result.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE)}")
+            onStabilization?.invoke(front, mode)
         }
     }
 
@@ -127,16 +169,20 @@ class DualCamera(context: Context) {
                 chooseSize(f, DualConfig.FRONT_PREVIEW),
                 lensesOf(b),
                 if (hasFixedFps(f, 30)) listOf(30, 60).filter { hasFixedFps(b, it) } else emptyList(),
+                b.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) ?: Range(1f, 1f),
+                f.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) ?: Range(1f, 1f),
             )
         }
         error("no concurrent back+front camera pair on this device")
     }
 
-    fun open(plan: CameraPlan, surfaces: Map<SourceType, Surface>, fps: Int, onReady: () -> Unit, onError: (String) -> Unit) {
+    fun open(plan: CameraPlan, surfaces: Map<SourceType, Surface>, fps: Int, stabilize: Boolean, onReady: () -> Unit, onError: (String) -> Unit) {
         this.plan = plan
         this.surfaces = surfaces
         this.fps = fps
+        this.stabilize = stabilize
         this.onError = onError
+        rebindWide = plan.lenses.size == 2
         teleId = lensBinding(plan)
         openDevices(withFront = true, onReady)
     }
@@ -150,13 +196,24 @@ class DualCamera(context: Context) {
      * bound to a physical lens works. These devices bind the stream to the main lens and switch to the
      * ultra-wide by restarting the back session ([setLens]).
      */
-    private fun lensBinding(plan: CameraPlan) = if (plan.lenses.size == 2) plan.lenses.last().physicalId else null
+    private fun lensBinding(plan: CameraPlan) = if (plan.lenses.size == 2 && !stabilize) plan.lenses.last().physicalId else null
+
+    /**
+     * Binding for zoom [ratio] on a two-lens device. With stabilization on, the main lens is reached
+     * through the logical camera (never asked to zoom below 1x, see [applyZoom]): request settings
+     * such as stabilization are only guaranteed there, not on a stream bound to a physical lens.
+     */
+    fun bindingFor(ratio: Float): String? {
+        val p = plan ?: return null
+        return if (ratio < 1f) p.lenses.first().physicalId else lensBinding(p)
+    }
 
     /** Rebinds the back stream to physical lens [physicalId] with the front camera open; the stream pauses while the sessions restart. */
-    fun setLens(physicalId: String, zoom: Float, onDone: () -> Unit) {
+    fun setLens(physicalId: String?, zoom: Float, onDone: () -> Unit) {
         handler.post {
             teleId = physicalId
-            backZoom = zoom
+            backEase.target = zoom
+            backEase.snap()
             closeDevices()
             openDevices(withFront = true, onDone)
         }
@@ -169,30 +226,84 @@ class DualCamera(context: Context) {
      */
     fun setTele(tele: Boolean, zoom: Float, onDone: () -> Unit) {
         handler.post {
-            teleId = if (tele) plan?.lenses?.lastOrNull()?.physicalId else null
+            // Leaving tele: back to the binding the zoom needs (the ultra-wide below 1x on [rebindWide] phones).
+            teleId = if (tele) plan?.lenses?.lastOrNull()?.physicalId else if (rebindWide) bindingFor(zoom) else null
             Log.d(TAG, "tele=$tele teleId=$teleId")
-            backZoom = zoom
+            backEase.target = zoom
+            backEase.snap()
             closeDevices()
             openDevices(withFront = !tele, onDone)
         }
     }
 
-    /** Zooms the rear camera to [ratio]; takes effect on the next frame, no session restart. Safe to call at touch rate. */
-    fun setBackZoom(ratio: Float) {
-        backZoom = ratio
-        if (zoomPosted.getAndSet(true)) return
-        handler.post {
-            zoomPosted.set(false)
-            val b = backBuilder ?: return@post
-            val s = backSession ?: return@post
-            runCatching {
-                applyZoom(b)
-                s.setRepeatingRequest(b.build(), backCallback, handler)
-            }.onFailure { Log.w(TAG, "zoom failed", it) }
+    /** Zooms the rear camera toward [ratio], smoothly, with no session restart. Safe to call at touch rate. */
+    fun setBackZoom(ratio: Float) = backEase.set(ratio)
+
+    /** Zooms the front camera toward [ratio] (its own CONTROL_ZOOM_RATIO); like [setBackZoom]. */
+    fun setFrontZoom(ratio: Float) = frontEase.set(ratio)
+
+    private fun applyFrontZoom(b: CaptureRequest.Builder) {
+        val r = plan?.frontZoom ?: return
+        b.set(CaptureRequest.CONTROL_ZOOM_RATIO, r.clamp(frontEase.shown))
+    }
+
+    private fun repeat(
+        b: CaptureRequest.Builder?, s: CameraCaptureSession?, cb: CameraCaptureSession.CaptureCallback,
+        apply: (CaptureRequest.Builder) -> Unit,
+    ) {
+        if (b == null || s == null) return
+        runCatching {
+            apply(b)
+            s.setRepeatingRequest(b.build(), cb, handler)
+        }.onFailure { Log.w(TAG, "zoom failed", it) }
+    }
+
+    /**
+     * Moves a zoom ratio ([shown], what the camera is asked for) toward [target] (what the slider
+     * wants) with an exponential ease in log space, one repeating request per display frame, so a
+     * dragged slider or a jump between two values zooms smoothly instead of in steps. Runs on the
+     * camera thread and stops when the target is reached.
+     */
+    private inner class Easer(private val apply: () -> Unit) {
+        @Volatile var target = 1f
+        /** Camera thread only. */
+        var shown = 1f
+            private set
+        private var ticking = false
+        private var lastNs = 0L
+
+        fun set(ratio: Float) {
+            target = ratio
+            handler.post {
+                if (ticking) return@post
+                ticking = true
+                lastNs = System.nanoTime()
+                handler.post(tick)
+            }
+        }
+
+        /** Jumps to the target at once: for a camera that is being reopened. Camera thread only. */
+        fun snap() {
+            shown = target
+        }
+
+        private val tick = object : Runnable {
+            override fun run() {
+                val now = System.nanoTime()
+                val k = 1f - kotlin.math.exp(-(now - lastNs) / 1e9f / ZOOM_EASE_S)
+                lastNs = now
+                val to = kotlin.math.ln(target)
+                val l = kotlin.math.ln(shown) + (to - kotlin.math.ln(shown)) * k
+                shown = if (abs(to - l) < 0.002f) target else kotlin.math.exp(l)
+                apply()
+                if (shown != target) handler.postDelayed(this, 16) else ticking = false
+            }
         }
     }
 
     fun close() {
+        // Stale callbacks (a queued failure retry, a late onOpened) must not reopen anything after this.
+        synchronized(this) { generation++ }
         closeDevices()
         thread.quitSafely()
     }
@@ -202,19 +313,44 @@ class DualCamera(context: Context) {
         runCatching { frontSession?.close() }
         runCatching { back?.close() }
         runCatching { front?.close() }
-        backSession = null; frontSession = null; back = null; front = null; backBuilder = null
+        backSession = null; frontSession = null; back = null; front = null; backBuilder = null; frontBuilder = null
         lastPhysicalId = null
+        reported.clear()
     }
 
     @SuppressLint("MissingPermission")
     private fun openDevices(withFront: Boolean, onReady: () -> Unit) {
         val plan = plan ?: return
+        val gen = synchronized(this) { ++generation }
         var remaining = if (withFront) 2 else 1
         val oneReady = {
             val left = synchronized(this) { --remaining }
             if (left == 0) onReady()
         }
-        val fail = { msg: String -> onError(msg) }
+        val fail = { msg: String ->
+            handler.post {
+                if (gen == generation) {
+                    if (!rebindWide && teleId == null && backEase.target < 1f && plan.lenses.size >= 2) {
+                        // The logical camera could not go below 1x with the front open: reach the ultra-wide by binding instead.
+                        Log.w(TAG, "failed at logical zoom ${backEase.target}, switching to lens rebinding: $msg")
+                        rebindWide = true
+                        teleId = bindingFor(backEase.target)
+                        closeDevices()
+                        openDevices(withFront, onReady)
+                    } else if (stabilize && remaining > 0) {
+                        // Never came up with stabilization: retry once without it instead of failing.
+                        Log.w(TAG, "start failed with stabilization, retrying without: $msg")
+                        stabilize = false
+                        if (teleId == null) teleId = lensBinding(plan)
+                        closeDevices()
+                        openDevices(withFront, onReady)
+                    } else {
+                        onError(msg)
+                    }
+                }
+            }
+            Unit
+        }
         // Some HALs (Pixel 5) reject a concurrent open if any session is already configured,
         // so sessions start only once every camera of the pair is open.
         val starters = mutableListOf<() -> Unit>()
@@ -227,7 +363,7 @@ class DualCamera(context: Context) {
             { backBuilder = it; applyZoom(it) }, backCallback, oneReady, fail, opened,
         )
         if (withFront) {
-            openOne(plan.frontId, surfaces.getValue(SourceType.SUB), null, { d, s -> front = d; frontSession = s }, {}, null, oneReady, fail, opened)
+            openOne(plan.frontId, surfaces.getValue(SourceType.SUB), null, { d, s -> front = d; frontSession = s }, { frontBuilder = it; applyFrontZoom(it) }, frontCallback, oneReady, fail, opened)
         }
     }
 
@@ -243,10 +379,17 @@ class DualCamera(context: Context) {
         fail: (String) -> Unit,
         opened: (() -> Unit) -> Unit,
     ) {
+        // Called from openDevices on the camera thread right after it bumped the generation.
+        val gen = generation
         manager.openCamera(id, executor, object : CameraDevice.StateCallback() {
             override fun onOpened(camera: CameraDevice) {
+                if (gen != generation) {
+                    // Closed or reopened while this open was in flight.
+                    camera.close()
+                    return
+                }
                 store(camera, null)
-                opened { createSession(camera, id, surface, physicalId, tune, { store(camera, it) }, callback, ready, fail) }
+                opened { createSession(camera, id, surface, physicalId, tune, { store(camera, it) }, callback, ready, fail, gen) }
             }
 
             override fun onDisconnected(camera: CameraDevice) {
@@ -272,21 +415,30 @@ class DualCamera(context: Context) {
         callback: CameraCaptureSession.CaptureCallback?,
         ready: () -> Unit,
         fail: (String) -> Unit,
+        gen: Int,
     ) {
+        /** The request settings shared by the session parameters and the repeating request. */
+        fun request() = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+            // The front camera tops out at 30; at 60 the compositor redraws the front's last frame.
+            val streamFps = if (id == plan?.frontId) minOf(fps, 30) else fps
+            set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(streamFps, streamFps))
+            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+            applyStabilization(this, id)
+        }
         val cfg = SessionConfiguration(
             SessionConfiguration.SESSION_REGULAR,
             listOf(OutputConfiguration(surface).apply { if (physicalId != null) setPhysicalCameraId(physicalId) }),
             executor,
             object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
+                    if (gen != generation) {
+                        session.close()
+                        return
+                    }
                     store(session)
                     try {
-                        val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                        val builder = request().apply {
                             addTarget(surface)
-                            // The front camera tops out at 30; at 60 the compositor redraws the front's last frame.
-                            val streamFps = if (id == plan?.frontId) minOf(fps, 30) else fps
-                            set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(streamFps, streamFps))
-                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                             tune(this)
                         }
                         session.setRepeatingRequest(builder.build(), callback, handler)
@@ -300,9 +452,40 @@ class DualCamera(context: Context) {
             },
         )
         try {
+            // Where the HAL lists stabilization as a session key, switching it after configuration would
+            // restart the pipeline. The parameters match the repeating request (fps included) so the first
+            // request does not force a reconfigure either.
+            val keys = manager.getCameraCharacteristics(id).availableSessionKeys.orEmpty()
+            if (stabilize && CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE in keys) {
+                cfg.sessionParameters = request().build()
+            }
             camera.createCaptureSession(cfg)
         } catch (e: Exception) {
             fail("camera $id createCaptureSession failed: $e")
+        }
+    }
+
+    /**
+     * Picks the best stabilization the camera lists. The only output here is a SurfaceTexture, which
+     * the HAL sees as a preview stream, so PREVIEW_STABILIZATION (all streams) is preferred over ON
+     * (guaranteed for video streams only). Without either, falls back to the optical stabilizer;
+     * with them OIS stays at the template default, since the HAL coordinates both.
+     */
+    private fun applyStabilization(b: CaptureRequest.Builder, id: String) {
+        val c = manager.getCameraCharacteristics(id)
+        val modes = c.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: intArrayOf()
+        val mode = when {
+            !stabilize -> CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+            STAB_PREVIEW in modes -> STAB_PREVIEW
+            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON in modes -> CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+            else -> CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+        }
+        b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, mode)
+        if (stabilize && mode == CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF) {
+            val ois = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: intArrayOf()
+            if (CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON in ois) {
+                b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+            }
         }
     }
 
@@ -313,8 +496,18 @@ class DualCamera(context: Context) {
      * of that lens's native view, so the ratio is divided by the tele lens's own ratio (1.0 = native).
      */
     private fun applyZoom(b: CaptureRequest.Builder) {
-        val native = plan?.lenses?.firstOrNull { it.physicalId == teleId }?.ratio ?: 1f
-        b.set(CaptureRequest.CONTROL_ZOOM_RATIO, (backZoom / native).coerceAtLeast(1f))
+        val p = plan ?: return
+        val bound = p.lenses.firstOrNull { it.physicalId == teleId }
+        val zoom = backEase.shown
+        val ratio = when {
+            // Stream bound to one lens: the ratio is relative to that lens, which cannot zoom out.
+            bound != null -> (zoom / bound.ratio).coerceAtLeast(1f)
+            // Pixel 5 class HAL: a logical zoom below 1x with the front open kills the device (see [rebindWide]).
+            rebindWide -> zoom.coerceAtLeast(1f)
+            // The logical camera switches lenses itself (Pixel 8: ultra-wide below 1x, with the front open).
+            else -> zoom
+        }
+        b.set(CaptureRequest.CONTROL_ZOOM_RATIO, p.backZoom.clamp(ratio))
     }
 
     /**
@@ -328,14 +521,15 @@ class DualCamera(context: Context) {
                 val pc = manager.getCameraCharacteristics(id)
                 val focal = pc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
                 val width = pc.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width
-                if (focal != null && width != null) id to focal / width else null
+                if (focal != null && width != null) Triple(id, focal / width, focal) else null
             }.getOrNull()
         }.sortedBy { it.second }
         if (lenses.size < 2) return emptyList()
-        val main = lenses[1].second
-        return lenses.map { (id, equiv) ->
-            val ratio = (equiv / main).coerceIn(range.lower, range.upper)
-            Lens(ratio, lensLabel(ratio), id)
+        val main = lenses[1]
+        return lenses.map { (id, equiv, focal) ->
+            val ratio = (equiv / main.second).coerceIn(range.lower, range.upper)
+            val crop = id != main.first && abs(focal - main.third) < main.third * 0.05f
+            Lens(ratio, lensLabel(ratio), id, optical = !crop)
         }
     }
 
@@ -359,6 +553,10 @@ class DualCamera(context: Context) {
     }
 
     companion object {
+        /** Time constant of the zoom ease: about 2/3 of the way after this long. */
+        private const val ZOOM_EASE_S = 0.08f
         private const val TAG = "DualCamera"
+        /** CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION (API 33); only used if the camera lists it. */
+        const val STAB_PREVIEW = 2
     }
 }
