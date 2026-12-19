@@ -101,8 +101,9 @@ class DualCamera(context: Context) {
     private var backSession: CameraCaptureSession? = null
     private var frontSession: CameraCaptureSession? = null
     private var backBuilder: CaptureRequest.Builder? = null
-    @Volatile private var backZoom = 1f
-    @Volatile private var frontZoom = 1f
+    /** The zoom each slider asks for; the cameras follow it smoothly (see [Easer]). */
+    private val backEase = Easer { repeat(backBuilder, backSession, backCallback, ::applyZoom) }
+    private val frontEase = Easer { repeat(frontBuilder, frontSession, frontCallback, ::applyFrontZoom) }
 
     /**
      * True when the ultra-wide is reached by binding the stream to it (a session restart, see
@@ -113,11 +114,9 @@ class DualCamera(context: Context) {
     @Volatile var rebindWide = false
         private set
     private var frontBuilder: CaptureRequest.Builder? = null
-    private val frontZoomPosted = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /** Physical camera the back stream is bound to in telephoto mode; null = logical camera (HAL picks the lens). */
     @Volatile private var teleId: String? = null
-    private val zoomPosted = AtomicBoolean(false)
     private var lastPhysicalId: String? = null
 
     /** Called (on the camera thread) when the rear camera's active physical lens changes. */
@@ -213,7 +212,8 @@ class DualCamera(context: Context) {
     fun setLens(physicalId: String?, zoom: Float, onDone: () -> Unit) {
         handler.post {
             teleId = physicalId
-            backZoom = zoom
+            backEase.target = zoom
+            backEase.snap()
             closeDevices()
             openDevices(withFront = true, onDone)
         }
@@ -229,45 +229,76 @@ class DualCamera(context: Context) {
             // Leaving tele: back to the binding the zoom needs (the ultra-wide below 1x on [rebindWide] phones).
             teleId = if (tele) plan?.lenses?.lastOrNull()?.physicalId else if (rebindWide) bindingFor(zoom) else null
             Log.d(TAG, "tele=$tele teleId=$teleId")
-            backZoom = zoom
+            backEase.target = zoom
+            backEase.snap()
             closeDevices()
             openDevices(withFront = !tele, onDone)
         }
     }
 
-    /** Zooms the rear camera to [ratio]; takes effect on the next frame, no session restart. Safe to call at touch rate. */
-    fun setBackZoom(ratio: Float) {
-        backZoom = ratio
-        if (zoomPosted.getAndSet(true)) return
-        handler.post {
-            zoomPosted.set(false)
-            val b = backBuilder ?: return@post
-            val s = backSession ?: return@post
-            runCatching {
-                applyZoom(b)
-                s.setRepeatingRequest(b.build(), backCallback, handler)
-            }.onFailure { Log.w(TAG, "zoom failed", it) }
-        }
-    }
+    /** Zooms the rear camera toward [ratio], smoothly, with no session restart. Safe to call at touch rate. */
+    fun setBackZoom(ratio: Float) = backEase.set(ratio)
 
-    /** Zooms the front camera to [ratio] (its own CONTROL_ZOOM_RATIO); like [setBackZoom], safe at touch rate. */
-    fun setFrontZoom(ratio: Float) {
-        frontZoom = ratio
-        if (frontZoomPosted.getAndSet(true)) return
-        handler.post {
-            frontZoomPosted.set(false)
-            val b = frontBuilder ?: return@post
-            val s = frontSession ?: return@post
-            runCatching {
-                applyFrontZoom(b)
-                s.setRepeatingRequest(b.build(), frontCallback, handler)
-            }.onFailure { Log.w(TAG, "front zoom failed", it) }
-        }
-    }
+    /** Zooms the front camera toward [ratio] (its own CONTROL_ZOOM_RATIO); like [setBackZoom]. */
+    fun setFrontZoom(ratio: Float) = frontEase.set(ratio)
 
     private fun applyFrontZoom(b: CaptureRequest.Builder) {
         val r = plan?.frontZoom ?: return
-        b.set(CaptureRequest.CONTROL_ZOOM_RATIO, r.clamp(frontZoom))
+        b.set(CaptureRequest.CONTROL_ZOOM_RATIO, r.clamp(frontEase.shown))
+    }
+
+    private fun repeat(
+        b: CaptureRequest.Builder?, s: CameraCaptureSession?, cb: CameraCaptureSession.CaptureCallback,
+        apply: (CaptureRequest.Builder) -> Unit,
+    ) {
+        if (b == null || s == null) return
+        runCatching {
+            apply(b)
+            s.setRepeatingRequest(b.build(), cb, handler)
+        }.onFailure { Log.w(TAG, "zoom failed", it) }
+    }
+
+    /**
+     * Moves a zoom ratio ([shown], what the camera is asked for) toward [target] (what the slider
+     * wants) with an exponential ease in log space, one repeating request per display frame, so a
+     * dragged slider or a jump between two values zooms smoothly instead of in steps. Runs on the
+     * camera thread and stops when the target is reached.
+     */
+    private inner class Easer(private val apply: () -> Unit) {
+        @Volatile var target = 1f
+        /** Camera thread only. */
+        var shown = 1f
+            private set
+        private var ticking = false
+        private var lastNs = 0L
+
+        fun set(ratio: Float) {
+            target = ratio
+            handler.post {
+                if (ticking) return@post
+                ticking = true
+                lastNs = System.nanoTime()
+                handler.post(tick)
+            }
+        }
+
+        /** Jumps to the target at once: for a camera that is being reopened. Camera thread only. */
+        fun snap() {
+            shown = target
+        }
+
+        private val tick = object : Runnable {
+            override fun run() {
+                val now = System.nanoTime()
+                val k = 1f - kotlin.math.exp(-(now - lastNs) / 1e9f / ZOOM_EASE_S)
+                lastNs = now
+                val to = kotlin.math.ln(target)
+                val l = kotlin.math.ln(shown) + (to - kotlin.math.ln(shown)) * k
+                shown = if (abs(to - l) < 0.002f) target else kotlin.math.exp(l)
+                apply()
+                if (shown != target) handler.postDelayed(this, 16) else ticking = false
+            }
+        }
     }
 
     fun close() {
@@ -299,11 +330,11 @@ class DualCamera(context: Context) {
         val fail = { msg: String ->
             handler.post {
                 if (gen == generation) {
-                    if (!rebindWide && teleId == null && backZoom < 1f && plan.lenses.size >= 2) {
+                    if (!rebindWide && teleId == null && backEase.target < 1f && plan.lenses.size >= 2) {
                         // The logical camera could not go below 1x with the front open: reach the ultra-wide by binding instead.
-                        Log.w(TAG, "failed at logical zoom $backZoom, switching to lens rebinding: $msg")
+                        Log.w(TAG, "failed at logical zoom ${backEase.target}, switching to lens rebinding: $msg")
                         rebindWide = true
-                        teleId = bindingFor(backZoom)
+                        teleId = bindingFor(backEase.target)
                         closeDevices()
                         openDevices(withFront, onReady)
                     } else if (stabilize && remaining > 0) {
@@ -467,13 +498,14 @@ class DualCamera(context: Context) {
     private fun applyZoom(b: CaptureRequest.Builder) {
         val p = plan ?: return
         val bound = p.lenses.firstOrNull { it.physicalId == teleId }
+        val zoom = backEase.shown
         val ratio = when {
             // Stream bound to one lens: the ratio is relative to that lens, which cannot zoom out.
-            bound != null -> (backZoom / bound.ratio).coerceAtLeast(1f)
+            bound != null -> (zoom / bound.ratio).coerceAtLeast(1f)
             // Pixel 5 class HAL: a logical zoom below 1x with the front open kills the device (see [rebindWide]).
-            rebindWide -> backZoom.coerceAtLeast(1f)
+            rebindWide -> zoom.coerceAtLeast(1f)
             // The logical camera switches lenses itself (Pixel 8: ultra-wide below 1x, with the front open).
-            else -> backZoom
+            else -> zoom
         }
         b.set(CaptureRequest.CONTROL_ZOOM_RATIO, p.backZoom.clamp(ratio))
     }
@@ -521,6 +553,8 @@ class DualCamera(context: Context) {
     }
 
     companion object {
+        /** Time constant of the zoom ease: about 2/3 of the way after this long. */
+        private const val ZOOM_EASE_S = 0.08f
         private const val TAG = "DualCamera"
         /** CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION (API 33); only used if the camera lists it. */
         const val STAB_PREVIEW = 2

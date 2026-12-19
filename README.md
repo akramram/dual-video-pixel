@@ -26,7 +26,7 @@ Taken on a Pixel 8 with two still photos instead of the camera feed: [Bear Lake,
   - 24 fps = 30 fps stream with frames dropped on a fixed schedule (average exact, spacing uneven)
   - Only rates the device actually offers are shown
 - Video stabilization on both cameras (on by default, in the settings dialog): preview stabilization where the camera offers it, else standard video stabilization, else the optical stabilizer. The settings chip shows `EIS`, or `EIS ✕` when the back camera reports it off
-- One smooth zoom slider per camera. The back one runs from the ultra-wide to the top of the camera's zoom range and changes lens on the way; the front one uses the front camera's own range
+- One smooth zoom slider per camera. The back one runs from the ultra-wide to the top of the camera's zoom range and changes lens on the way; the front one uses the front camera's own range. The camera eases to each new value, so dragging or tapping the track zooms without jumps
   - Phones with a telephoto lens also get a separate **Tele** mode: it turns the front camera off and binds the stream to the telephoto lens so zooming out never falls back to the main lens (the HAL does not allow the tele lens while the front camera is open)
   - A crop mode of the main sensor (the Pixel 8 lists one as a third back camera) is not a telephoto lens and gets no Tele button
 - Videos are saved to `Movies/DualVideo` through MediaStore; the last video appears as a thumbnail
